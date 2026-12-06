@@ -15,7 +15,7 @@ use openmls::{
     prelude::{
         Ciphersuite, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn,
         OpenMlsProvider, ProcessedMessageContent, ProtocolVersion,
-        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY,
+        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, SenderRatchetConfiguration,
     },
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -30,9 +30,19 @@ use crate::{
     storage::JsonCodec,
 };
 
-/// NSA CNSA 2.0+: ML-KEM-1024 KEM + AES-256-GCM AEAD + SHA-512 + ML-DSA-87 signatures.
+/// Experimental IETF draft PQ ciphersuite (`0x0906`): ML-KEM-1024 + AES-256-GCM + SHA-512 + ML-DSA-87.
 pub const SUBROSA_CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87;
+
+/// Retained decryption generation window per sender within an MLS epoch.
+///
+/// Async Tor / offline-queue retries can legitimately reorder bursts past `OpenMLS`'s default
+/// window of `5`, triggering false `TooDistantInThePast` decryption failures. Keys are still
+/// deleted immediately upon decryption or epoch advancement.
+pub const MLS_OUT_OF_ORDER_TOLERANCE: u32 = 64;
+
+/// Maximum skipped decryption generations accepted forward within a single MLS epoch.
+pub const MLS_MAX_FORWARD_DISTANCE: u32 = 1000;
 
 /// `OpenMLS` provider binding `openmls_libcrux_crypto` and our shared `SQLCipher` `Connection`.
 pub struct SubrosaMlsProvider<'conn> {
@@ -210,6 +220,10 @@ impl MlsService {
             .ciphersuite(SUBROSA_CIPHERSUITE)
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(
+                MLS_OUT_OF_ORDER_TOLERANCE,
+                MLS_MAX_FORWARD_DISTANCE,
+            ))
             .build();
 
         MlsGroup::new_with_group_id(
@@ -373,6 +387,10 @@ impl MlsService {
         let join_cfg = MlsGroupJoinConfig::builder()
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(
+                MLS_OUT_OF_ORDER_TOLERANCE,
+                MLS_MAX_FORWARD_DISTANCE,
+            ))
             .build();
 
         let staged = StagedWelcome::new_from_welcome(provider, &join_cfg, welcome, None)

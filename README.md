@@ -188,7 +188,9 @@ Subrosa/
 ├── flutter_rust_bridge.yaml                # FRB v2 codegen config
 ├── core/subrosa-core/                      # 100% crypto, MLS, Tor transport, queue & SQLCipher
 │   ├── migrations/0001..0004               # SQLCipher schema migrations (receipts, certs, invites)
-│   ├── tests/tor_e2e.rs                    # Ignored live Tor E2E integration tests
+│   ├── tests/
+│   │   ├── mls_chaos.rs                  # Deterministic MLS chaos, 200-seed & split-brain suite
+│   │   └── tor_e2e.rs                    # Ignored live Tor E2E integration tests
 │   └── src/                                # api, backup, crypto, engine, error, identity, keystore, mls, queue, storage, transport
 ├── app/                                    # Thin Flutter UI (macOS, iOS, Android, Windows)
 │   ├── macos/Runner/                       # AppDelegate (Keychain, Menu Bar, Hide-to-Background)
@@ -213,7 +215,7 @@ Subrosa/
 ### Verification Suite
 
 ```zsh
-# Rust lints, unit tests (36 tests), and advisory audit
+# Rust lints, unit tests (36 unit + 3 MLS chaos tests), and advisory audit
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit
