@@ -23,6 +23,36 @@ Subrosa is designed from first principles to eliminate central servers, social g
 
 ---
 
+## Download & Quick Install (macOS Apple Silicon)
+
+Pre-built, ad-hoc signed macOS releases (`arm64`) are published under [**GitHub Releases**](https://github.com/McCryptoX/Subrosa/releases). The bundle statically embeds `libsubrosa_core.dylib` (`liblzma`, `SQLCipher`, and `OpenSSL`) as well as `subrosa-pt` — **no Homebrew or developer tools are required to run it**.
+
+1. Download **`Subrosa-macos-arm64.zip`** and **`SHA256SUMS.txt`** from the latest release.
+2. Open **Terminal** in your Downloads folder (`cd ~/Downloads`) and run:
+
+```zsh
+# 1. Verify integrity (recommended)
+shasum -a 256 -c SHA256SUMS.txt
+
+# 2. Extract the app bundle
+unzip Subrosa-macos-arm64.zip
+
+# 3. Remove the macOS Gatekeeper quarantine attribute (ad-hoc signed build)
+xattr -cr Subrosa.app
+
+# 4. Optional: move into Applications and launch
+mv Subrosa.app /Applications/
+open /Applications/Subrosa.app
+```
+
+> [!NOTE]
+> **Why `xattr -cr Subrosa.app` is needed:** Because Subrosa is ad-hoc signed (without a paid Apple Developer ID notarization certificate), macOS Gatekeeper flags downloaded `.zip` archives with a `com.apple.quarantine` attribute. Clearing that attribute allows `Subrosa.app` to launch cleanly. If macOS still prompts on first launch, right-click `Subrosa.app` → **Open**, or allow it once via **System Settings → Privacy & Security → Open Anyway**.
+
+- **First Launch:** Choose a local display name and set a master passphrase (you can optionally store it in the **macOS Keychain** for automatic unlock).
+- **Menu Bar & Background Mode:** Closing the window or pressing `Cmd+Q` hides Subrosa to the macOS menu bar while keeping your overlay circuits active. Use the menu bar icon (`Beenden`) to quit completely.
+
+---
+
 ## System Architecture
 
 ```mermaid
