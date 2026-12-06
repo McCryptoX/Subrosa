@@ -1,0 +1,7 @@
+rust_input: crate::api
+rust_root: core/subrosa-core
+rust_output: core/subrosa-core/src/frb_generated.rs
+dart_output: app/lib/bridge
+add_mod_to_lib: false
+llvm_path:
+  - /opt/homebrew/opt/llvm

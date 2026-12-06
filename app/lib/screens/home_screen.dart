@@ -1,0 +1,1057 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../bridge/api.dart' as api;
+import '../desktop_shell.dart';
+import '../widgets/connection_monitor_dialog.dart';
+import '../widgets/dialogs.dart';
+
+/// Main split-view messaging workspace (conversations sidebar + text chat pane).
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({
+    super.key,
+    required this.dataDir,
+    required this.initialStatus,
+    required this.onLocked,
+  });
+
+  final String dataDir;
+  final api.ProfileStatusDto initialStatus;
+  final VoidCallback onLocked;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final TextEditingController _composerCtrl = TextEditingController();
+  final ScrollController _msgScrollCtrl = ScrollController();
+
+  Timer? _pollTimer;
+  late api.ProfileStatusDto _status;
+  api.ConnectionTelemetryDto? _telemetry;
+  List<api.ConversationDto> _conversations = <api.ConversationDto>[];
+  List<api.MessageDto> _messages = <api.MessageDto>[];
+  String? _selectedConversationId;
+  bool _sending = false;
+  bool _syncing = false;
+  bool _windowVisible = true;
+  String? _bannerMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _status = widget.initialStatus;
+    _initDesktopIntegration();
+    _refreshAll();
+    _pollTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _refreshAll(),
+    );
+  }
+
+  Future<void> _initDesktopIntegration() async {
+    final bool visible = await DesktopShell.isWindowVisible();
+    if (mounted) {
+      setState(() => _windowVisible = visible);
+    }
+    DesktopShell.registerCallbacks(
+      onSyncNow: () {
+        if (!_syncing && _status.networkState == 'online') {
+          _syncNow();
+        }
+      },
+      onOpenConnectionView: _openConnectionMonitor,
+      onLockProfile: _lock,
+      onWindowVisibilityChanged: (bool isVisible) {
+        if (!mounted) {
+          return;
+        }
+        setState(() => _windowVisible = isVisible);
+        if (isVisible) {
+          _refreshAll();
+        } else {
+          _pushMenuBarState();
+        }
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    DesktopShell.clearCallbacks();
+    _composerCtrl.dispose();
+    _msgScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pushMenuBarState() async {
+    final api.ConnectionTelemetryDto? t = _telemetry;
+    final int kbSent = t != null ? (t.bytesSentPadded ~/ BigInt.from(1024)).toInt() : 0;
+    final int kbRecv =
+        t != null ? (t.bytesReceivedPadded ~/ BigInt.from(1024)).toInt() : 0;
+    await DesktopShell.updateMenuBarState(
+      unlocked: _status.unlocked,
+      networkState: _status.networkState,
+      reachabilityState: _status.reachabilityState,
+      bootstrapPercent: t?.bootstrapPercent ?? 0,
+      framesSent: t?.framesSent.toInt() ?? 0,
+      framesReceived: t?.framesReceived.toInt() ?? 0,
+      bytesSentKb: kbSent,
+      bytesRecvKb: kbRecv,
+      pendingOutbound: _status.pendingOutbound,
+      unreadCount: _status.unreadMessages,
+    );
+  }
+
+  Future<void> _refreshAll() async {
+    try {
+      if (_windowVisible && _selectedConversationId != null) {
+        await api.markConversationRead(
+          conversationId: _selectedConversationId!,
+        );
+      }
+      api.ProfileStatusDto st =
+          await api.getProfileStatus(dataDir: widget.dataDir);
+      if (!st.unlocked) {
+        if (mounted) {
+          widget.onLocked();
+        }
+        return;
+      }
+      final api.ConnectionTelemetryDto telemetry =
+          await api.getConnectionTelemetry();
+      final List<api.ConversationDto> convs = await api.listConversations();
+      String? activeId = _selectedConversationId;
+      if (activeId == null ||
+          !convs.any((api.ConversationDto c) => c.conversationId == activeId)) {
+        activeId = convs.isNotEmpty ? convs.first.conversationId : null;
+        if (_windowVisible && activeId != null) {
+          await api.markConversationRead(conversationId: activeId);
+          st = await api.getProfileStatus(dataDir: widget.dataDir);
+        }
+      }
+
+      final List<api.MessageDto> msgs = activeId != null
+          ? await api.listMessages(conversationId: activeId)
+          : <api.MessageDto>[];
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _status = st;
+        _telemetry = telemetry;
+        _conversations = convs;
+        _selectedConversationId = activeId;
+        _messages = msgs;
+      });
+      await _pushMenuBarState();
+    } catch (_) {
+      // Periodic poll ignores transient lock transitions.
+    }
+  }
+
+  Future<void> _syncNow() async {
+    setState(() => _syncing = true);
+    try {
+      final api.SyncStatsDto stats = await api.syncNow();
+      await _refreshAll();
+      if (mounted) {
+        final String msg;
+        if (stats.attempted == 0) {
+          msg = 'Keine fälligen Nachrichten in der Warteschlange.';
+        } else if (stats.delivered == 0 && stats.retried > 0) {
+          msg =
+              'Gegenstelle aktuell nicht erreichbar (${stats.retried} wartend). Automatischer Neuversuch aktiv.';
+        } else {
+          msg =
+              'Synchronisiert: ${stats.delivered} zugestellt, ${stats.retried} wartend.';
+        }
+        setState(() {
+          _bannerMessage = msg;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _bannerMessage = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _syncing = false);
+      }
+    }
+  }
+
+  Future<void> _openConnectionMonitor() async {
+    await showConnectionMonitorDialog(
+      context,
+      onOpenNetworkSettings: _openNetworkSettings,
+    );
+    if (mounted) {
+      await _refreshAll();
+    }
+  }
+
+  Future<void> _openAddContact() async {
+    final api.ContactAddedDto? added = await showAddContactDialog(context);
+    if (added == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _selectedConversationId = added.conversationId;
+      _bannerMessage =
+          'Chat mit ${added.contactName} gestartet (Sicherheits-Code: ${added.safetyCode}).';
+    });
+    await _refreshAll();
+  }
+
+  Future<void> _openCreateGroup() async {
+    final api.GroupCreatedDto? created = await showCreateGroupDialog(context);
+    if (created == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _selectedConversationId = created.conversationId;
+      _bannerMessage =
+          'Gruppe „${created.title}“ mit ${created.memberCount} Mitgliedern erstellt.';
+    });
+    await _refreshAll();
+  }
+
+  Future<void> _openAddGroupMember(api.ConversationDto conversation) async {
+    final String? addedName = await showAddGroupMemberDialog(
+      context,
+      conversationId: conversation.conversationId,
+      groupTitle: conversation.title ?? 'Gruppe',
+    );
+    if (addedName == null || !mounted) {
+      return;
+    }
+    setState(() {
+      _bannerMessage =
+          'Mitglied ($addedName) wurde zur Gruppe hinzugefügt.';
+    });
+    await _refreshAll();
+  }
+
+  Future<void> _openNetworkSettings() async {
+    final bool saved = await showNetworkSettingsDialog(context);
+    if (!saved || !mounted) {
+      return;
+    }
+    if (_status.networkState == 'online' || _status.networkState == 'connecting') {
+      await api.startNetwork();
+    }
+    await _refreshAll();
+    if (mounted) {
+      setState(() => _bannerMessage = 'Netzwerkeinstellungen aktualisiert.');
+    }
+  }
+
+  Future<void> _openBackupExport() async {
+    final String? outPath = await showBackupExportDialog(context);
+    if (outPath != null && mounted) {
+      setState(() => _bannerMessage = 'Backup gespeichert unter: $outPath');
+    }
+  }
+
+  Future<void> _openDisplayNameEdit() async {
+    final bool saved = await showDisplayNameDialog(
+      context,
+      currentName: _status.displayName ?? '',
+      readReceiptsEnabled: _status.readReceiptsEnabled,
+    );
+    if (saved && mounted) {
+      await _refreshAll();
+      setState(
+        () => _bannerMessage = 'Profil & Datenschutzeinstellungen aktualisiert.',
+      );
+    }
+  }
+
+  Future<void> _resolvePaused(String messageId, bool resend) async {
+    try {
+      await api.resolvePausedMessage(messageId: messageId, resend: resend);
+      await _refreshAll();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _bannerMessage = e.toString());
+      }
+    }
+  }
+
+  Future<void> _lock() async {
+    await api.lockProfile();
+    await DesktopShell.updateMenuBarState(
+      unlocked: false,
+      networkState: 'offline',
+      reachabilityState: 'offline',
+      bootstrapPercent: 0,
+      framesSent: 0,
+      framesReceived: 0,
+      bytesSentKb: 0,
+      bytesRecvKb: 0,
+      pendingOutbound: 0,
+      unreadCount: 0,
+    );
+    if (mounted) {
+      widget.onLocked();
+    }
+  }
+
+  Future<void> _sendMessage() async {
+    final String? convId = _selectedConversationId;
+    final String text = _composerCtrl.text.trim();
+    if (convId == null || text.isEmpty || _sending) {
+      return;
+    }
+
+    setState(() => _sending = true);
+    try {
+      await api.sendTextMessage(conversationId: convId, bodyText: text);
+      _composerCtrl.clear();
+      await _refreshAll();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_msgScrollCtrl.hasClients) {
+          _msgScrollCtrl.jumpTo(_msgScrollCtrl.position.maxScrollExtent);
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _bannerMessage = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+      }
+    }
+  }
+
+  api.ConversationDto? get _activeConversation {
+    for (final api.ConversationDto c in _conversations) {
+      if (c.conversationId == _selectedConversationId) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final api.ConversationDto? active = _activeConversation;
+
+    return Scaffold(
+      body: Row(
+          children: <Widget>[
+            SizedBox(
+              width: 318,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerLow,
+                  border: Border(
+                    right: BorderSide(color: scheme.outlineVariant),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _buildSidebarHeader(scheme),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: FilledButton.tonalIcon(
+                                  onPressed: _openAddContact,
+                                  icon: const Icon(
+                                    Icons.person_add_alt_1,
+                                    size: 16,
+                                  ),
+                                  label: const Text(
+                                    'Neuer Chat',
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: FilledButton.tonalIcon(
+                                  onPressed: _openCreateGroup,
+                                  icon: const Icon(Icons.group_add, size: 16),
+                                  label: const Text(
+                                    'Neue Gruppe',
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            onPressed: () => showMyInviteDialog(context),
+                            icon: const Icon(Icons.qr_code, size: 18),
+                            label: const Text('Einmal-Einladung'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: _conversations.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(20),
+                                child: Text(
+                                  'Noch keine Konversationen.\n\nErzeuge eine „Einmal-Einladung“ oder füge eine erhaltene Einladung über „Neuer Chat“ hinzu.',
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                ),
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: _conversations.length,
+                              itemBuilder: (BuildContext ctx, int idx) {
+                                final api.ConversationDto conv =
+                                    _conversations[idx];
+                                final bool selected = conv.conversationId ==
+                                    _selectedConversationId;
+                                return _ConversationTile(
+                                  conversation: conv,
+                                  selected: selected,
+                                  onTap: () {
+                                    setState(() {
+                                      _selectedConversationId =
+                                          conv.conversationId;
+                                    });
+                                    _refreshAll();
+                                  },
+                                );
+                              },
+                            ),
+                    ),
+                    const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: _SidebarFooterButton(
+                              icon: Icons.tune,
+                              label: 'Netzwerk',
+                              onTap: _openNetworkSettings,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: _SidebarFooterButton(
+                              icon: Icons.save_alt,
+                              label: 'Backup',
+                              onTap: _openBackupExport,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: _SidebarFooterButton(
+                              icon: Icons.lock_outline,
+                              label: 'Sperren',
+                              onTap: _lock,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Expanded(
+              child: Column(
+                children: <Widget>[
+                  if (_bannerMessage != null || _status.networkError != null)
+                    MaterialBanner(
+                      content: Text(
+                        _bannerMessage ?? _status.networkError ?? '',
+                      ),
+                      actions: <Widget>[
+                        TextButton(
+                          onPressed: () =>
+                              setState(() => _bannerMessage = null),
+                          child: const Text('OK'),
+                        ),
+                      ],
+                    ),
+                  Expanded(
+                    child: active == null
+                        ? _buildEmptyChatPane(scheme)
+                        : _buildActiveChatPane(scheme, active),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+    );
+  }
+
+  Widget _buildSidebarHeader(ColorScheme scheme) {
+    final (String label, Color bg, Color fg) = switch (_status.networkState) {
+      'online' => switch (_status.reachabilityState) {
+          'degraded_retry' => (
+              'Wiederverbindung…',
+              const Color(0xFF453214),
+              const Color(0xFFFCD34D),
+            ),
+          'bootstrapping' => (
+              'Veröffentliche…',
+              const Color(0xFF453214),
+              const Color(0xFFFCD34D),
+            ),
+          _ => (
+              'Bereit',
+              const Color(0xFF134E3A),
+              const Color(0xFF6EE7B7),
+            ),
+        },
+      'connecting' => (
+          'Verbinde…',
+          const Color(0xFF453214),
+          const Color(0xFFFCD34D),
+        ),
+      'error' => ('Fehler', scheme.errorContainer, scheme.onErrorContainer),
+      _ => ('Offline', scheme.surfaceContainerHighest, scheme.onSurfaceVariant),
+    };
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Text(
+                'Subrosa',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleLarge
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const Spacer(),
+              ActionChip(
+                backgroundColor: bg,
+                side: BorderSide.none,
+                tooltip: 'Overlay-Verbindung anzeigen',
+                avatar: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: fg,
+                    shape: BoxShape.circle,
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: fg.withValues(alpha: 0.65),
+                        blurRadius: 6,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                ),
+                label: Text(
+                  label,
+                  style: TextStyle(color: fg, fontSize: 12),
+                ),
+                onPressed: _openConnectionMonitor,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          InkWell(
+            onTap: _openDisplayNameEdit,
+            borderRadius: BorderRadius.circular(6),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '${_status.displayName ?? 'Benutzer'} · ${_status.deviceLabel ?? 'Gerät'}'
+                      '${_status.pendingOutbound > 0 ? ' · ${_status.pendingOutbound} wartend' : ''}',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                  Icon(Icons.edit_outlined, size: 14, color: scheme.onSurfaceVariant),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyChatPane(ColorScheme scheme) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            Icons.chat_bubble_outline,
+            size: 48,
+            color: scheme.onSurfaceVariant,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Wähle links einen Chat aus oder starte eine neue Konversation.',
+            style: TextStyle(color: scheme.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActiveChatPane(
+    ColorScheme scheme,
+    api.ConversationDto conversation,
+  ) {
+    final String title = conversation.title ??
+        'Chat (${conversation.conversationId.substring(0, conversation.conversationId.length.clamp(0, 12))})';
+    final bool isVerified = conversation.trustState == 'verified';
+
+    return Column(
+      children: <Widget>[
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: scheme.outlineVariant)),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            title,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        if (isVerified) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.verified,
+                            size: 18,
+                            color: scheme.primary,
+                          ),
+                        ],
+                      ],
+                    ),
+                    Text(
+                      conversation.uiKind == 'group'
+                          ? 'Gruppe · ${conversation.memberCount} Mitglieder · Epoche ${conversation.currentEpoch}'
+                              '${conversation.state == 'fork_detected' ? ' · Gruppenstatus wird abgeglichen…' : ''}'
+                          : 'Direktchat · Epoche ${conversation.currentEpoch}'
+                              '${conversation.state == 'fork_detected' ? ' · Gruppenstatus wird abgeglichen…' : ''}',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              if (conversation.uiKind == 'group') ...<Widget>[
+                OutlinedButton.icon(
+                  onPressed: () => _openAddGroupMember(conversation),
+                  icon: const Icon(Icons.person_add_outlined, size: 18),
+                  label: const Text('Mitglied'),
+                ),
+                const SizedBox(width: 8),
+              ],
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final String? outcome = await showContactSecurityDialog(
+                    context,
+                    conversation: conversation,
+                  );
+                  if (!mounted || outcome == null) {
+                    return;
+                  }
+                  if (outcome == 'deleted') {
+                    setState(() {
+                      _selectedConversationId = null;
+                      _bannerMessage =
+                          'Chat und zugehörige Daten wurden lokal gelöscht.';
+                    });
+                  }
+                  await _refreshAll();
+                },
+                icon: Icon(
+                  isVerified
+                      ? Icons.verified_user
+                      : Icons.verified_user_outlined,
+                  size: 18,
+                ),
+                label: Text(
+                  conversation.uiKind == 'group'
+                      ? 'Details & Sicherheit'
+                      : 'Sicherheits-Code',
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton(
+                tooltip: 'Ausgehende Warteschlange jetzt synchronisieren',
+                onPressed: _syncing || _status.networkState != 'online'
+                    ? null
+                    : _syncNow,
+                icon: _syncing
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.sync),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _messages.isEmpty
+              ? Center(
+                  child: Text(
+                    'Noch keine Nachrichten. Alle Texte werden Ende-zu-Ende verschlüsselt.',
+                    style: TextStyle(color: scheme.onSurfaceVariant),
+                  ),
+                )
+              : ListView.builder(
+                  controller: _msgScrollCtrl,
+                  padding: const EdgeInsets.all(18),
+                  itemCount: _messages.length,
+                  itemBuilder: (BuildContext ctx, int idx) {
+                    final api.MessageDto msg = _messages[idx];
+                    return _MessageBubble(
+                      message: msg,
+                      showSenderName:
+                          conversation.uiKind == 'group' && !msg.isOutgoing,
+                      readReceiptsEnabled: _status.readReceiptsEnabled,
+                      onResolvePaused: (bool resend) =>
+                          _resolvePaused(msg.messageId, resend),
+                    );
+                  },
+                ),
+        ),
+        Container(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: scheme.outlineVariant)),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  controller: _composerCtrl,
+                  enabled: !_sending,
+                  maxLines: 4,
+                  minLines: 1,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => _sendMessage(),
+                  decoration: const InputDecoration(
+                    hintText: 'Reine Textnachricht schreiben…',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              FilledButton.icon(
+                onPressed: _sending ? null : _sendMessage,
+                icon: const Icon(Icons.send, size: 18),
+                label: const Text('Senden'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ConversationTile extends StatelessWidget {
+  const _ConversationTile({
+    required this.conversation,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final api.ConversationDto conversation;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final String label = conversation.title ??
+        'Chat ${conversation.conversationId.substring(0, conversation.conversationId.length.clamp(0, 10))}';
+    final bool verified = conversation.trustState == 'verified';
+
+    return ListTile(
+      selected: selected,
+      selectedTileColor: scheme.secondaryContainer.withValues(alpha: 0.45),
+      leading: CircleAvatar(
+        backgroundColor: scheme.primaryContainer,
+        child: conversation.uiKind == 'group'
+            ? Icon(Icons.group, color: scheme.onPrimaryContainer, size: 20)
+            : Text(
+                label.isNotEmpty ? label.characters.first.toUpperCase() : 'S',
+                style: TextStyle(color: scheme.onPrimaryContainer),
+              ),
+      ),
+      title: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (verified)
+            Icon(Icons.verified, size: 14, color: scheme.primary),
+        ],
+      ),
+      subtitle: Text(
+        conversation.uiKind == 'group'
+            ? 'Gruppe · ${conversation.memberCount} Mitgl. · Ep. ${conversation.currentEpoch}'
+                '${conversation.state == 'fork_detected' ? ' · Abgleich' : ''}'
+            : 'Ep. ${conversation.currentEpoch}'
+                '${conversation.state == 'fork_detected' ? ' · Abgleich' : ''}',
+        style: const TextStyle(fontSize: 12),
+      ),
+      onTap: onTap,
+    );
+  }
+}
+
+class _MessageBubble extends StatelessWidget {
+  const _MessageBubble({
+    required this.message,
+    required this.showSenderName,
+    required this.readReceiptsEnabled,
+    required this.onResolvePaused,
+  });
+
+  final api.MessageDto message;
+  final bool showSenderName;
+  final bool readReceiptsEnabled;
+  final ValueChanged<bool> onResolvePaused;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+
+    if (message.deliveryStatus == 'system_notice') {
+      return Center(
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHighest.withValues(alpha: 0.7),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Text(
+            message.bodyText,
+            style: Theme.of(context)
+                .textTheme
+                .labelSmall
+                ?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ),
+      );
+    }
+
+    final bool mine = message.isOutgoing;
+    final bool isPaused =
+        message.deliveryStatus == 'paused_membership_changed';
+    final DateTime dt = DateTime.fromMillisecondsSinceEpoch(
+      message.createdAt.toInt() * 1000,
+    ).toLocal();
+    final String hh = dt.hour.toString().padLeft(2, '0');
+    final String mm = dt.minute.toString().padLeft(2, '0');
+
+    final bool isRead = readReceiptsEnabled && message.readAt != null;
+    final bool isDelivered =
+        message.deliveryStatus == 'delivered' || message.deliveredAt != null;
+    final bool isFailed = message.deliveryStatus == 'failed';
+    final Color metaColor =
+        (mine ? scheme.onPrimaryContainer : scheme.onSurfaceVariant)
+            .withValues(alpha: 0.78);
+    final IconData statusIcon = isFailed
+        ? Icons.error_outline
+        : ((isRead || isDelivered) ? Icons.done_all : Icons.done);
+    final Color statusIconColor = isRead
+        ? const Color(0xFF38BDF8)
+        : (isFailed ? scheme.error : metaColor);
+
+    return Align(
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        constraints: const BoxConstraints(maxWidth: 480),
+        decoration: BoxDecoration(
+          color: isPaused
+              ? scheme.tertiaryContainer
+              : (mine ? scheme.primaryContainer : scheme.surfaceContainerHigh),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Column(
+          crossAxisAlignment:
+              mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+          children: <Widget>[
+            if (showSenderName && message.senderDisplayName != null) ...<Widget>[
+              Text(
+                message.senderDisplayName!,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: scheme.primary,
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 2),
+            ],
+            SelectableText(
+              message.bodyText,
+              style: TextStyle(
+                color: isPaused
+                    ? scheme.onTertiaryContainer
+                    : (mine ? scheme.onPrimaryContainer : scheme.onSurface),
+              ),
+            ),
+            const SizedBox(height: 4),
+            if (mine && !isPaused)
+              Tooltip(
+                message: 'Zustell- & Lesestatus anzeigen',
+                child: InkWell(
+                  onTap: () => showMessageReceiptDialog(
+                    context,
+                    message: message,
+                    readReceiptsEnabled: readReceiptsEnabled,
+                  ),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 2,
+                      vertical: 1,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          '$hh:$mm',
+                          style: TextStyle(fontSize: 11, color: metaColor),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(statusIcon, size: 15, color: statusIconColor),
+                      ],
+                    ),
+                  ),
+                ),
+              )
+            else
+              Text(
+                isPaused
+                    ? '$hh:$mm · Pausiert (Mitgliedschaft geändert)'
+                    : '$hh:$mm',
+                style: TextStyle(fontSize: 11, color: metaColor),
+              ),
+            if (isPaused) ...<Widget>[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () => onResolvePaused(true),
+                    child: const Text('An aktuelle Gruppe senden'),
+                  ),
+                  TextButton(
+                    onPressed: () => onResolvePaused(false),
+                    child: const Text('Verwerfen'),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarFooterButton extends StatelessWidget {
+  const _SidebarFooterButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 18, color: scheme.primary),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: scheme.primary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

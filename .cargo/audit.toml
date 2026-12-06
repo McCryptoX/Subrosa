@@ -1,0 +1,24 @@
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 (Marvin Attack on rsa 0.9.10):
+    # Pulled transitively by arti-client 0.49.0 (tor-llcrypto / ssh-key-fork-arti).
+    # Marvin Attack targets private-key RSA PKCS#1 v1.5 decryption; Subrosa runs strictly
+    # as a Tor client (legacy RSA-1024 public-key verification only) and performs zero
+    # private-key RSA operations anywhere. Remove once Arti upgrades to rsa >= 0.10.
+    "RUSTSEC-2023-0071",
+
+    # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 timing variability):
+    # Inactive optional dependency edge of ssh-key-fork-arti 0.6.7 in Cargo.lock
+    # (absent from `cargo tree --target all`; not compiled into the binary;
+    # Subrosa uses zero NIST-P256/P384/P521 curves). Remove once ssh-key-fork-arti
+    # updates its optional p256/p384/p521 bounds.
+    "RUSTSEC-2026-0387",
+
+    # RUSTSEC-2026-0502 (sqlcipher-src 419.0.6 / CVE-2026-119375 via libsqlite3-sys 0.39.1):
+    # Constrained by openmls_sqlite_storage 0.4.0-rc.1 requiring rusqlite ^0.41 (rusqlite 0.41.1).
+    # Only exploitable when opening an untrusted external .db paired with an attacker-written
+    # -wal file of mismatched page size. Subrosa exclusively opens its own local encrypted
+    # SQLCipher DB inside the app's private data directory (0700/0600).
+    # Remove once openmls_sqlite_storage supports rusqlite >= 0.42 (sqlcipher-src >= 420.0.0).
+    "RUSTSEC-2026-0502",
+]

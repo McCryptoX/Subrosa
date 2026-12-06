@@ -1,0 +1,103 @@
+[package]
+name = "subrosa-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Core networking, storage, and end-to-end messaging engine for Subrosa"
+
+[lib]
+name = "subrosa_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Networking / Anonymous Transport (Arti 0.49.0)
+# IMPORTANT: DO NOT enable `static-sqlite` on `arti-client` because `tor-dirmgr` links SQLite
+# and `subrosa-core` provides the single unified `rusqlite 0.41.0` with `bundled-sqlcipher-vendored-openssl`.
+arti-client = { version = "0.49.0", default-features = false, features = [
+    "tokio",
+    "rustls",
+    "compression",
+    "onion-service-client",
+    "onion-service-service",
+    "bridge-client",
+    "pt-client",
+    "keymgr",
+    "vanguards",
+    "hs-pow-full",
+    "experimental-api",
+] }
+tor-hsservice = { version = "0.49.0", features = ["hs-pow-full"] }
+tor-rtcompat = { version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
+tor-chanmgr = "0.49.0"
+tor-ptmgr = { version = "0.49.0", features = ["managed-pts"] }
+tor-config = "0.49.0"
+tor-keymgr = "0.49.0"
+tor-proto = "0.49.0"
+tor-cell = "0.49.0"
+tor-hscrypto = "0.49.0"
+tor-llcrypto = "0.49.0"
+safelog = "0.10.2"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# Force static linking of liblzma (used by Arti directory compression) so macOS/mobile bundles
+# never depend on Homebrew's /opt/homebrew/opt/xz/lib/liblzma.5.dylib.
+liblzma-sys = { version = "0.4.9", features = ["static"] }
+
+# MLS Protocol (RFC 9420 + PQ Ciphersuites + Fork Resolution)
+openmls = { version = "0.10.0-rc.1", features = [
+    "draft-ietf-mls-pq-ciphersuites",
+    "fork-resolution",
+    "libcrux-provider",
+    "sqlite-provider",
+] }
+openmls_traits = { version = "0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "0.5.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_sqlite_storage = { version = "0.4.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+
+# Post-Quantum Hybrid & Primitives (NSA CNSA 2.0+ + BSI-Hybrid, unified on rand / rand_core 0.10)
+ml-kem = { version = "0.3.4", features = ["zeroize", "getrandom"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize", "getrandom"] }
+ed25519-dalek = { version = "3.0.0", features = ["zeroize", "rand_core"] }
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+hkdf = "0.13.0"
+sha2 = { version = "0.11.3", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+secrecy = "0.10.3"
+subtle = "2.6.1"
+rand = "0.10.4"
+
+# Encrypted Local Storage (SQLCipher — exact intersection 0.41.0 of tor-dirmgr >=0.36,<0.43 and openmls_sqlite_storage 0.4.0-rc.1 ^0.41; pulls patched libsqlite3-sys 0.39.0 fixing RUSTSEC-2026-0459)
+rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+# FFI Bridge to Flutter
+flutter_rust_bridge = "=2.13.0"
+
+# Async Runtime, Serialization, Errors, Sanitized Diagnostics
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+futures = "0.3"
+tls_codec = "0.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+url = "2.5.9"
+base64 = "0.23.1"
+hex = "0.4.3"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []
+# Phase 2 hardware-backed KeyStoreProvider targets
+hardware-keystore-apple = []
+hardware-keystore-android = []
+hardware-keystore-windows = []

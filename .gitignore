@@ -1,0 +1,47 @@
+# Rust / Cargo build outputs
+/target/
+/dist/
+**/*.rs.bk
+
+# Flutter / Dart build & tooling artifacts
+app/.dart_tool/
+app/build/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/macos/Flutter/ephemeral/
+app/ios/Flutter/ephemeral/
+app/ios/Pods/
+app/macos/Pods/
+app/.symlinks/
+
+# Local encrypted databases & runtime state (never commit state or endpoint metadata)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.subrosa-state/
+arti-state/
+arti-cache/
+
+# Local keys, certificates, and environment files
+*.key
+*.pem
+.env
+.env.*
+
+# OS & editor noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*.iml
+
+# Machine-specific generated Flutter & Gradle files
+app/ios/Flutter/Generated.xcconfig
+app/ios/Flutter/flutter_export_environment.sh
+app/android/local.properties
+app/android/.gradle/

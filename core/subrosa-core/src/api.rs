@@ -1,0 +1,1930 @@
+//! Thin, FFI-safe session boundary for `flutter_rust_bridge` (zero crypto/protocol logic in Dart).
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use secrecy::{ExposeSecret, SecretString};
+use tokio::{
+    sync::{Mutex, Notify, RwLock, mpsc},
+    task::JoinHandle,
+};
+use tracing::{info, warn};
+
+use crate::{
+    backup::{BackupKdfParams, seal_backup_container},
+    crypto::compute_verification_code,
+    engine::{PENDING_ENDPOINT_PLACEHOLDER, SubrosaEngine},
+    error::{Result, SubrosaError},
+    identity::compute_verification_emojis,
+    keystore::{Argon2Params, Argon2idMasterPasswordProvider},
+    queue::{
+        OutboundAttemptResult, PreparedTarget, finalize_outbound_batch, prepare_due_outbound_batch,
+    },
+    storage::{ConversationRecord, MessageRecord, current_unix_ts},
+    transport::{
+        ConnectionTelemetryState, EndpointHandle, InviteFrameVerdict, NetworkConfig, ProxyConfig,
+        ReachabilityState, SharedTelemetry, SubrosaTransport, TransportMode, build_proxy_protocol,
+        default_lyrebird_path, parse_bridge_line,
+    },
+};
+
+const MAX_OUTBOUND_BATCH: i64 = 16;
+const MAX_FLUSH_PASSES: usize = 4;
+const OUTBOUND_TICK_SECS: u64 = 5;
+const REACHABILITY_WAIT_SECS: u64 = 90;
+
+/// UI-safe summary of local profile lock state, identity metadata, and network health.
+///
+/// Never exposes private keys, passwords, or raw endpoint addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ProfileStatusDto {
+    /// Whether the encrypted profile is currently unlocked in memory.
+    pub unlocked: bool,
+    /// Whether `<data_dir>/subrosa.db` already exists on disk.
+    pub profile_exists: bool,
+    /// Human-readable display name.
+    pub display_name: Option<String>,
+    /// Human-readable device label.
+    pub device_label: Option<String>,
+    /// Local device ID.
+    pub device_id: Option<String>,
+    /// Local account ID.
+    pub account_id: Option<String>,
+    /// Network state (`offline`, `connecting`, `online`, `error`).
+    pub network_state: String,
+    /// Reachability state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
+    pub reachability_state: String,
+    /// Sanitized diagnostic error if `network_state == "error"`.
+    pub network_error: Option<String>,
+    /// Whether a live overlay receiving address has been established.
+    pub endpoint_ready: bool,
+    /// Number of outbound frames queued or waiting for retry.
+    pub pending_outbound: u32,
+    /// Whether E2EE read receipts (`Gesehen`) are sent and displayed (Signal/Threema symmetry).
+    pub read_receipts_enabled: bool,
+    /// Number of unseen incoming non-system messages across all conversations.
+    pub unread_messages: u32,
+}
+
+/// UI-safe summary of a conversation group (1:1 or multi-party).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationDto {
+    /// Unique conversation ID.
+    pub conversation_id: String,
+    /// UI presentation hint (`direct` or `group`).
+    pub ui_kind: String,
+    /// Display title (`COALESCE(local_alias, display_name)` for 1:1 or explicit group title).
+    pub title: Option<String>,
+    /// Current MLS epoch number.
+    pub current_epoch: u64,
+    /// Group health state (`active`, `fork_detected`, `recovering`, `archived`).
+    pub state: String,
+    /// Contact verification trust state (`unverified`, `verified`, `blocked`).
+    pub trust_state: String,
+    /// Number of distinct active accounts participating in this conversation (including self).
+    pub member_count: u32,
+    /// Out-of-band 8-digit safety verification code if a peer account is present.
+    pub safety_code: Option<String>,
+    /// Out-of-band 4-emoji fingerprint derived from pinned root keys.
+    pub safety_emojis: Option<String>,
+}
+
+/// UI-safe text message DTO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageDto {
+    /// Unique message ID.
+    pub message_id: String,
+    /// Parent conversation ID.
+    pub conversation_id: String,
+    /// Sender account ID.
+    pub sender_account_id: String,
+    /// Sender device ID.
+    pub sender_device_id: String,
+    /// Resolved E2EE sender display name (`local_alias` override if set, or E2EE pseudonym).
+    pub sender_display_name: Option<String>,
+    /// `true` if sent by this local device.
+    pub is_outgoing: bool,
+    /// Plaintext body.
+    pub body_text: String,
+    /// Delivery state (`queued`, `sent`, `delivered`, `failed`, `paused_membership_changed`, `system_notice`).
+    pub delivery_status: String,
+    /// Sender creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Unix timestamp when delivery ACK was confirmed (`None` while queued/failed).
+    pub delivered_at: Option<i64>,
+    /// Unix timestamp when peer read receipt confirmed viewing (`None` if unread or receipts disabled).
+    pub read_at: Option<i64>,
+}
+
+/// Result returned when creating a 3+ person serverless group chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCreatedDto {
+    /// Created conversation ID.
+    pub conversation_id: String,
+    /// Group display title.
+    pub title: String,
+    /// Initial active account count (creator + invitees).
+    pub member_count: u32,
+}
+
+/// UI-safe member entry for a conversation's participant list & per-member verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberDto {
+    /// Member account identifier.
+    pub account_id: String,
+    /// Resolved display name (`local_alias` or E2EE display name).
+    pub display_name: String,
+    /// `true` when representing the local account.
+    pub is_self: bool,
+    /// Verification state (`verified`, `unverified`, `blocked`).
+    pub trust_state: String,
+    /// Symmetric 8-digit verification code with this peer (`None` for self).
+    pub safety_code: Option<String>,
+    /// Symmetric 4-emoji verification fingerprint with this peer (`None` for self).
+    pub safety_emojis: Option<String>,
+}
+
+/// Result returned when importing a peer's invitation and starting a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactAddedDto {
+    /// Created conversation ID.
+    pub conversation_id: String,
+    /// Imported contact display name.
+    pub contact_name: String,
+    /// Symmetric 8-digit out-of-band verification code.
+    pub safety_code: String,
+}
+
+/// Summary of an explicit outbound queue sync pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatsDto {
+    /// Items attempted.
+    pub attempted: u32,
+    /// Items acknowledged by recipients.
+    pub delivered: u32,
+    /// Items scheduled for retry.
+    pub retried: u32,
+    /// Items permanently failed.
+    pub failed_permanent: u32,
+}
+
+/// UI-safe network & proxy settings DTO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkSettingsDto {
+    /// Transport mode (`direct`, `bridge_webtunnel`, `bridge_obfs4`, `bridge_snowflake`).
+    pub transport_mode: String,
+    /// Bridge lines.
+    pub bridge_lines: Vec<String>,
+    /// Optional pluggable transport executable path.
+    pub pt_binary_path: Option<String>,
+    /// Whether HTTP CONNECT proxy is enabled.
+    pub proxy_enabled: bool,
+    /// Proxy host.
+    pub proxy_host: Option<String>,
+    /// Proxy port.
+    pub proxy_port: Option<u16>,
+    /// Optional Basic auth username.
+    pub proxy_username: Option<String>,
+    /// Whether a proxy password is already stored in `SQLCipher`.
+    pub has_proxy_password: bool,
+}
+
+/// Single live status or traffic event for the connection monitor console.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionEventDto {
+    /// Unix timestamp in seconds.
+    pub timestamp_unix: i64,
+    /// Event category (`info`, `phase`, `tx`, `rx`, `warn`, `error`).
+    pub kind: String,
+    /// Neutral human-readable German event description.
+    pub message: String,
+}
+
+/// UI-safe live telemetry snapshot of the active overlay connection and multi-hop routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTelemetryDto {
+    /// Connection state (`offline`, `connecting`, `online`, `error`).
+    pub network_state: String,
+    /// Bootstrap progress percentage (`0..=100`).
+    pub bootstrap_percent: u8,
+    /// Neutral German phase description.
+    pub bootstrap_phase: String,
+    /// Main endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
+    pub main_endpoint_state: String,
+    /// Dedicated invite endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
+    pub invite_endpoint_state: String,
+    /// Active transport mode (`direct`, `obfs4`, `webtunnel`).
+    pub transport_mode: String,
+    /// Whether an upstream HTTP CONNECT proxy is configured.
+    pub proxy_active: bool,
+    /// Unix timestamp when current session became online.
+    pub connected_since_unix: Option<i64>,
+    /// Unix timestamp of latest frame TX or RX.
+    pub last_activity_unix: Option<i64>,
+    /// Total 4-KB-aligned frames acknowledged on TX.
+    pub frames_sent: u64,
+    /// Total 4-KB-aligned frames accepted on RX.
+    pub frames_received: u64,
+    /// Total padded bytes sent.
+    pub bytes_sent_padded: u64,
+    /// Total padded bytes received.
+    pub bytes_received_padded: u64,
+    /// Latest measured end-to-end delivery duration in milliseconds.
+    pub last_roundtrip_ms: Option<u32>,
+    /// Number of outbound frames queued locally.
+    pub pending_outbound: u32,
+    /// Sanitized transport error or blockage hint, if any.
+    pub last_error: Option<String>,
+    /// Recent live telemetry events.
+    pub events: Vec<ConnectionEventDto>,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+struct UnlockedSession {
+    engine: SubrosaEngine,
+    data_dir: PathBuf,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+struct NetworkRuntimeState {
+    status: String,
+    last_error: Option<String>,
+    transport: Option<Arc<SubrosaTransport>>,
+    telemetry: SharedTelemetry,
+    invite_tx: Option<mpsc::Sender<InviteFrameVerdict>>,
+    invite_generation: u64,
+    bg_tasks: Vec<JoinHandle<()>>,
+    generation: u64,
+}
+
+impl NetworkRuntimeState {
+    fn offline() -> Self {
+        Self {
+            status: "offline".into(),
+            last_error: None,
+            transport: None,
+            telemetry: Arc::new(RwLock::new(ConnectionTelemetryState::offline())),
+            invite_tx: None,
+            invite_generation: 0,
+            bg_tasks: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+struct GlobalSession {
+    profile: Arc<Mutex<Option<UnlockedSession>>>,
+    network: Arc<Mutex<NetworkRuntimeState>>,
+    flush_lock: Arc<Mutex<()>>,
+    flush_notify: Arc<Notify>,
+}
+
+static GLOBAL_SESSION: OnceLock<GlobalSession> = OnceLock::new();
+
+fn session() -> &'static GlobalSession {
+    GLOBAL_SESSION.get_or_init(|| GlobalSession {
+        profile: Arc::new(Mutex::new(None)),
+        network: Arc::new(Mutex::new(NetworkRuntimeState::offline())),
+        flush_lock: Arc::new(Mutex::new(())),
+        flush_notify: Arc::new(Notify::new()),
+    })
+}
+
+fn db_and_salt_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
+    (data_dir.join("subrosa.db"), data_dir.join("keystore.salt"))
+}
+
+/// Initializes `flutter_rust_bridge` runtime utilities once at process startup.
+#[flutter_rust_bridge::frb(sync)]
+pub fn init_bridge_runtime() {
+    flutter_rust_bridge::setup_default_user_utils();
+}
+
+/// Checks whether an initialized local profile database exists under `data_dir`.
+#[must_use]
+#[flutter_rust_bridge::frb(sync)]
+#[allow(clippy::needless_pass_by_value)]
+pub fn is_profile_initialized(data_dir: String) -> bool {
+    let dir = PathBuf::from(data_dir);
+    let (db_path, salt_path) = db_and_salt_paths(&dir);
+    db_path.is_file() && salt_path.is_file()
+}
+
+/// Unlocks an existing encrypted profile or initializes a brand-new profile with Argon2id.
+///
+/// # Errors
+/// Returns a sanitized German error string if parameters are invalid or the password is wrong.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn unlock_or_create_profile(
+    data_dir: String,
+    master_password: String,
+    display_name: String,
+    device_label: String,
+    auto_connect: bool,
+) -> std::result::Result<ProfileStatusDto, String> {
+    unlock_with_argon2_params(
+        data_dir,
+        master_password,
+        display_name,
+        device_label,
+        auto_connect,
+        Argon2Params::production_default(),
+    )
+    .await
+}
+
+async fn unlock_with_argon2_params(
+    data_dir: String,
+    master_password: String,
+    display_name: String,
+    device_label: String,
+    auto_connect: bool,
+    argon2_params: Argon2Params,
+) -> std::result::Result<ProfileStatusDto, String> {
+    if master_password.chars().count() < 8 {
+        return Err("Das Master-Passwort muss mindestens 8 Zeichen lang sein.".into());
+    }
+    let dir = PathBuf::from(&data_dir);
+    let (db_path, salt_path) = db_and_salt_paths(&dir);
+    let already_exists = db_path.is_file() && salt_path.is_file();
+
+    let clean_name = display_name.trim().to_owned();
+    let clean_label = if device_label.trim().is_empty() {
+        "macOS".to_owned()
+    } else {
+        device_label.trim().to_owned()
+    };
+    if !already_exists && clean_name.is_empty() {
+        return Err("Bitte einen Anzeigenamen angeben.".into());
+    }
+
+    let name_for_init = if clean_name.is_empty() {
+        "Subrosa".to_owned()
+    } else {
+        clean_name
+    };
+
+    let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
+        let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
+        let keystore = Argon2idMasterPasswordProvider::new(
+            SecretString::from(master_password),
+            argon2_params,
+        );
+        let eng = SubrosaEngine::open_or_initialize(
+            &db_path,
+            &salt_path,
+            &keystore,
+            &name_for_init,
+            &clean_label,
+            &placeholder,
+        )?;
+        eng.storage()
+            .recover_stuck_in_flight(current_unix_ts())?;
+        Ok(eng)
+    })
+    .await
+    .map_err(|_| "Interner Fehler beim Entsperren.".to_owned())?
+    .map_err(sanitize_user_error)?;
+
+    stop_network_inner().await;
+
+    {
+        let mut guard = session().profile.lock().await;
+        *guard = Some(UnlockedSession {
+            engine,
+            data_dir: dir,
+        });
+    }
+
+    if auto_connect {
+        start_network().await
+    } else {
+        Ok(get_profile_status(data_dir).await)
+    }
+}
+
+/// Restores an account from an encrypted `*.subrosa-backup` file into a clean `data_dir`,
+/// generates fresh device & MLS keys with a higher `DeviceCert` sequence number, and queues
+/// silent `Reconnect` notifications to all stored contacts.
+///
+/// # Errors
+/// Returns a sanitized error message if the target profile already exists, passwords are invalid,
+/// or backup decryption fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn restore_account_from_backup(
+    data_dir: String,
+    master_password: String,
+    backup_file_path: String,
+    backup_password: String,
+    device_label: String,
+    auto_connect: bool,
+) -> std::result::Result<ProfileStatusDto, String> {
+    if master_password.chars().count() < 8 {
+        return Err("Das neue Master-Passwort muss mindestens 8 Zeichen lang sein.".into());
+    }
+    if backup_password.is_empty() {
+        return Err("Bitte das Backup-Passwort eingeben.".into());
+    }
+    if is_profile_initialized(data_dir.clone()) {
+        return Err(
+            "Im Zielverzeichnis existiert bereits ein Profil. Bitte zuerst bereinigen oder anderen Ordner wählen."
+                .into(),
+        );
+    }
+
+    let dir = PathBuf::from(&data_dir);
+    let (db_path, salt_path) = db_and_salt_paths(&dir);
+    let backup_path = PathBuf::from(&backup_file_path);
+    let clean_label = if device_label.trim().is_empty() {
+        "macOS".to_owned()
+    } else {
+        device_label.trim().to_owned()
+    };
+
+    let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
+        let backup_bytes = std::fs::read(&backup_path)?;
+        let keystore = Argon2idMasterPasswordProvider::new(
+            SecretString::from(master_password),
+            Argon2Params::production_default(),
+        );
+        SubrosaEngine::restore_from_backup_bytes(
+            &db_path,
+            &salt_path,
+            &keystore,
+            &backup_bytes,
+            &SecretString::from(backup_password),
+            &clean_label,
+        )
+    })
+    .await
+    .map_err(|_| "Interner Fehler beim Wiederherstellen des Backups.".to_owned())?
+    .map_err(sanitize_user_error)?;
+
+    stop_network_inner().await;
+
+    {
+        let mut guard = session().profile.lock().await;
+        *guard = Some(UnlockedSession {
+            engine,
+            data_dir: dir,
+        });
+    }
+
+    if auto_connect {
+        start_network().await
+    } else {
+        Ok(get_profile_status(data_dir).await)
+    }
+}
+
+/// Locks the active profile, stopping networking and zeroizing in-memory key material.
+///
+/// # Errors
+/// Never returns an error in normal operation.
+pub async fn lock_profile() -> std::result::Result<(), String> {
+    stop_network_inner().await;
+    let mut guard = session().profile.lock().await;
+    *guard = None;
+    info!("locked local profile");
+    Ok(())
+}
+
+/// Starts or restarts the anonymous overlay network node using persisted settings.
+///
+/// Bootstrap runs asynchronously so the UI remains responsive while circuits build.
+///
+/// # Errors
+/// Returns an error if the profile is locked or persisted network configuration is invalid.
+pub async fn start_network() -> std::result::Result<ProfileStatusDto, String> {
+    let (net_cfg, onion_seed, state_dir, cache_dir, data_dir_str) = {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        let mut cfg = unlocked
+            .engine
+            .load_network_config()
+            .map_err(sanitize_user_error)?;
+        if cfg.pt_binary_path.is_none() {
+            cfg.pt_binary_path = default_lyrebird_path();
+        }
+        validate_network_config(&cfg).map_err(sanitize_user_error)?;
+        let onion_seed = unlocked
+            .engine
+            .unwrap_onion_seed()
+            .map_err(sanitize_user_error)?
+            .map(|s| *s.expose_secret());
+        let net_root = unlocked.data_dir.join("net");
+        (
+            cfg,
+            onion_seed,
+            net_root.join("state"),
+            net_root.join("cache"),
+            unlocked.data_dir.to_string_lossy().into_owned(),
+        )
+    };
+
+    stop_network_inner().await;
+
+    let mut initial_tel = ConnectionTelemetryState::offline();
+    initial_tel.bootstrap_percent = 5;
+    initial_tel.bootstrap_phase = "Initialisiere Overlay-Verbindung…".into();
+    initial_tel.push_event("phase", "Verbindungsaufbau gestartet");
+    let telemetry = Arc::new(RwLock::new(initial_tel));
+
+    let generation = {
+        let mut net = session().network.lock().await;
+        net.generation = net.generation.saturating_add(1);
+        net.status = "connecting".into();
+        net.last_error = None;
+        net.telemetry = Arc::clone(&telemetry);
+        net.generation
+    };
+
+    let startup_handle = tokio::spawn(bootstrap_network_task(
+        generation,
+        net_cfg,
+        onion_seed,
+        state_dir,
+        cache_dir,
+        telemetry,
+    ));
+
+    {
+        let mut net = session().network.lock().await;
+        if net.generation == generation {
+            net.bg_tasks.push(startup_handle);
+        } else {
+            startup_handle.abort();
+        }
+    }
+
+    Ok(get_profile_status(data_dir_str).await)
+}
+
+async fn start_transport_with_retry(
+    generation: u64,
+    net_cfg: &NetworkConfig,
+    onion_seed: Option<[u8; 32]>,
+    state_dir: &Path,
+    cache_dir: &Path,
+    incoming_tx: mpsc::Sender<InviteFrameVerdict>,
+    telemetry: SharedTelemetry,
+) -> Option<Result<SubrosaTransport>> {
+    match SubrosaTransport::start_with_seed_verdict_telemetry(
+        state_dir,
+        cache_dir,
+        net_cfg,
+        "subrosa-node",
+        onion_seed,
+        incoming_tx.clone(),
+        Arc::clone(&telemetry),
+    )
+    .await
+    {
+        Ok(t) => Some(Ok(t)),
+        Err(first_err) => {
+            warn!(error = %first_err, "overlay bootstrap failed; retrying once after pause");
+            telemetry
+                .write()
+                .await
+                .push_event("warn", "Startversuch wiederholt…");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if session().network.lock().await.generation != generation {
+                return None;
+            }
+            Some(
+                SubrosaTransport::start_with_seed_verdict_telemetry(
+                    state_dir,
+                    cache_dir,
+                    net_cfg,
+                    "subrosa-node",
+                    onion_seed,
+                    incoming_tx,
+                    telemetry,
+                )
+                .await,
+            )
+        }
+    }
+}
+
+async fn bootstrap_network_task(
+    generation: u64,
+    net_cfg: NetworkConfig,
+    onion_seed: Option<[u8; 32]>,
+    state_dir: PathBuf,
+    cache_dir: PathBuf,
+    telemetry: SharedTelemetry,
+) {
+    let (incoming_tx, incoming_rx) = mpsc::channel::<InviteFrameVerdict>(128);
+    let (invite_tx, invite_rx) = mpsc::channel::<InviteFrameVerdict>(32);
+
+    let Some(start_result) = start_transport_with_retry(
+        generation,
+        &net_cfg,
+        onion_seed,
+        &state_dir,
+        &cache_dir,
+        incoming_tx,
+        Arc::clone(&telemetry),
+    )
+    .await
+    else {
+        return;
+    };
+
+    match start_result {
+        Ok(transport) => {
+            let endpoint = transport.local_endpoint().clone();
+            let transport = Arc::new(transport);
+
+            {
+                let mut prof_guard = session().profile.lock().await;
+                if let Some(ref mut unlocked) = *prof_guard
+                    && let Err(e) = unlocked.engine.update_local_endpoint(&endpoint)
+                {
+                    warn!(error = %e, "failed persisting updated local endpoint");
+                }
+            }
+
+            if let Err(e) = transport.ensure_invite_endpoint(1, invite_tx.clone()).await {
+                warn!(error = %e, "failed pre-warming invite endpoint");
+            }
+
+            let wait_dur = Duration::from_secs(REACHABILITY_WAIT_SECS);
+            if let Err(e) = transport.wait_until_reachable(wait_dur).await {
+                warn!(error = %e, "overlay reachability wait elapsed; continuing background sync");
+            }
+
+            let mut net = session().network.lock().await;
+            if net.generation != generation {
+                return;
+            }
+
+            let bg_tasks = spawn_network_loops(&transport, incoming_rx, invite_rx);
+            net.transport = Some(transport);
+            net.invite_tx = Some(invite_tx);
+            net.invite_generation = net.invite_generation.max(1);
+            net.status = "online".into();
+            net.last_error = None;
+            net.bg_tasks = bg_tasks;
+        }
+        Err(err) => {
+            let user_err = sanitize_user_error(err);
+            {
+                let mut tel = telemetry.write().await;
+                tel.blocked_hint = Some(user_err.clone());
+                tel.push_event("error", user_err.clone());
+            }
+            let mut net = session().network.lock().await;
+            if net.generation == generation {
+                net.status = "error".into();
+                net.last_error = Some(user_err);
+                net.transport = None;
+                net.invite_tx = None;
+            }
+        }
+    }
+}
+
+fn spawn_network_loops(
+    transport: &Arc<SubrosaTransport>,
+    mut incoming_rx: mpsc::Receiver<InviteFrameVerdict>,
+    mut invite_rx: mpsc::Receiver<InviteFrameVerdict>,
+) -> Vec<JoinHandle<()>> {
+    let inbound_task = tokio::spawn(async move {
+        while let Some((frame, verdict_tx)) = incoming_rx.recv().await {
+            let (accepted, trigger_flush) = {
+                let mut prof_guard = session().profile.lock().await;
+                if let Some(ref mut unlocked) = *prof_guard {
+                    match unlocked.engine.process_incoming_wire_frame(&frame) {
+                        Ok(action) => {
+                            let reconnect = matches!(
+                                action,
+                                crate::engine::InboundAction::ReconnectApplied { .. }
+                            );
+                            (true, reconnect)
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "ignored invalid inbound frame");
+                            (false, false)
+                        }
+                    }
+                } else {
+                    (false, false)
+                }
+            };
+            let _ = verdict_tx.send(accepted);
+            if trigger_flush {
+                trigger_background_flush();
+            }
+        }
+    });
+
+    let invite_task = tokio::spawn(async move {
+        while let Some((frame, verdict_tx)) = invite_rx.recv().await {
+            let accepted = {
+                let prof_guard = session().profile.lock().await;
+                if let Some(ref unlocked) = *prof_guard {
+                    unlocked
+                        .engine
+                        .process_incoming_invite_frame(&frame)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            };
+            let _ = verdict_tx.send(accepted);
+        }
+    });
+
+    let transport_for_sync = Arc::clone(transport);
+    let outbound_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(OUTBOUND_TICK_SECS));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = session().flush_notify.notified() => {}
+            }
+            if let Err(e) = flush_with_transport(&transport_for_sync).await {
+                warn!(error = %e, "periodic outbound flush failed");
+            }
+        }
+    });
+
+    vec![inbound_task, invite_task, outbound_task]
+}
+
+/// Stops the overlay network node cleanly while keeping the profile unlocked offline.
+///
+/// # Errors
+/// Never returns an error in normal operation.
+pub async fn stop_network() -> std::result::Result<ProfileStatusDto, String> {
+    stop_network_inner().await;
+    let data_dir = {
+        let guard = session().profile.lock().await;
+        guard
+            .as_ref()
+            .map(|u| u.data_dir.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    Ok(get_profile_status(data_dir).await)
+}
+
+async fn stop_network_inner() {
+    let (tasks, transport) = {
+        let mut disconnected = ConnectionTelemetryState::offline();
+        disconnected.push_event("info", "Verbindung getrennt");
+        let mut net = session().network.lock().await;
+        net.generation = net.generation.saturating_add(1);
+        net.status = "offline".into();
+        net.last_error = None;
+        net.invite_tx = None;
+        net.telemetry = Arc::new(RwLock::new(disconnected));
+        let tasks = std::mem::take(&mut net.bg_tasks);
+        let transport = net.transport.take();
+        (tasks, transport)
+    };
+    for task in &tasks {
+        task.abort();
+    }
+    drop(transport);
+    for task in tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+    let guard = session().profile.lock().await;
+    if let Some(ref unlocked) = *guard
+        && let Err(e) = unlocked
+            .engine
+            .storage()
+            .recover_stuck_in_flight(current_unix_ts())
+    {
+        warn!(error = %e, "failed resetting in_flight queue items on stop");
+    }
+}
+
+/// Returns the current profile & network status without exposing secrets or endpoints.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
+    let profile_exists = if data_dir.is_empty() {
+        false
+    } else {
+        is_profile_initialized(data_dir)
+    };
+    let (network_state, network_error, transport_opt) = {
+        let net = session().network.lock().await;
+        (net.status.clone(), net.last_error.clone(), net.transport.clone())
+    };
+    let reachability_state = match transport_opt {
+        Some(t) => t.reachability_state().await.as_str().to_owned(),
+        None if network_state == "connecting" => "bootstrapping".to_owned(),
+        None => "offline".to_owned(),
+    };
+    let guard = session().profile.lock().await;
+    if let Some(ref unlocked) = *guard {
+        let pending_outbound = unlocked.engine.count_pending_outbound().unwrap_or(0);
+        let read_receipts_enabled = unlocked.engine.read_receipts_enabled().unwrap_or(true);
+        let unread_messages = unlocked.engine.count_unseen_incoming().unwrap_or(0);
+        ProfileStatusDto {
+            unlocked: true,
+            profile_exists: true,
+            display_name: Some(unlocked.engine.display_name().to_owned()),
+            device_label: Some(unlocked.engine.local_device_label().to_owned()),
+            device_id: Some(unlocked.engine.local_device_id().to_owned()),
+            account_id: Some(unlocked.engine.local_account_id().to_owned()),
+            network_state,
+            reachability_state,
+            network_error,
+            endpoint_ready: unlocked.engine.has_live_endpoint(),
+            pending_outbound,
+            read_receipts_enabled,
+            unread_messages,
+        }
+    } else {
+        ProfileStatusDto {
+            unlocked: false,
+            profile_exists,
+            display_name: None,
+            device_label: None,
+            device_id: None,
+            account_id: None,
+            network_state: "offline".into(),
+            reachability_state: "offline".into(),
+            network_error: None,
+            endpoint_ready: false,
+            pending_outbound: 0,
+            read_receipts_enabled: true,
+            unread_messages: 0,
+        }
+    }
+}
+
+/// Returns live in-memory overlay connection telemetry without leaking addresses or secrets.
+pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
+    let (network_state, network_error, telemetry_handle) = {
+        let net = session().network.lock().await;
+        (net.status.clone(), net.last_error.clone(), net.telemetry.clone())
+    };
+    let snap = telemetry_handle.read().await.clone();
+
+    let (transport_mode, proxy_active, pending_outbound) = {
+        let guard = session().profile.lock().await;
+        if let Some(ref unlocked) = *guard {
+            let pending = unlocked.engine.count_pending_outbound().unwrap_or(0);
+            match unlocked.engine.load_network_config() {
+                Ok(cfg) => (cfg.mode.as_str().to_owned(), cfg.proxy.is_some(), pending),
+                Err(_) => ("direct".to_owned(), false, pending),
+            }
+        } else {
+            ("direct".to_owned(), false, 0)
+        }
+    };
+
+    ConnectionTelemetryDto {
+        network_state,
+        bootstrap_percent: snap.bootstrap_percent,
+        bootstrap_phase: snap.bootstrap_phase,
+        main_endpoint_state: snap
+            .main_endpoint_state
+            .map_or("offline", ReachabilityState::as_str)
+            .to_owned(),
+        invite_endpoint_state: snap
+            .invite_endpoint_state
+            .map_or("offline", ReachabilityState::as_str)
+            .to_owned(),
+        transport_mode,
+        proxy_active,
+        connected_since_unix: snap.connected_since_unix,
+        last_activity_unix: snap.last_activity_unix,
+        frames_sent: snap.frames_sent,
+        frames_received: snap.frames_received,
+        bytes_sent_padded: snap.bytes_sent_padded,
+        bytes_received_padded: snap.bytes_received_padded,
+        last_roundtrip_ms: snap.last_roundtrip_ms,
+        pending_outbound,
+        last_error: network_error.or(snap.blocked_hint),
+        events: snap
+            .events
+            .into_iter()
+            .map(|e| ConnectionEventDto {
+                timestamp_unix: e.timestamp_unix,
+                kind: e.kind,
+                message: e.message,
+            })
+            .collect(),
+    }
+}
+
+/// Generates a Zero-Metadata, time-limited single-use `subrosa://invite/...` token on a
+/// dedicated rotatable invite endpoint.
+///
+/// # Errors
+/// Returns an error if the profile is locked or the network connection is not yet ready.
+pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<String, String> {
+    let (transport, invite_tx, invite_gen) = {
+        let mut net = session().network.lock().await;
+        let t = net.transport.clone().ok_or_else(|| {
+            "Bitte zuerst die Netzwerkverbindung starten, bis Status 'Bereit' erreicht ist."
+                .to_owned()
+        })?;
+        let tx = net
+            .invite_tx
+            .clone()
+            .ok_or_else(|| "Einladungsdienst ist noch nicht bereit.".to_owned())?;
+        net.invite_generation = net.invite_generation.saturating_add(1);
+        (t, tx, net.invite_generation)
+    };
+
+    let invite_ep = transport
+        .ensure_invite_endpoint(invite_gen, invite_tx)
+        .await
+        .map_err(sanitize_user_error)?;
+    if let Err(e) = transport
+        .wait_until_invite_reachable(Duration::from_secs(15))
+        .await
+    {
+        warn!(error = %e, "invite endpoint not yet published; proceeding with freshly registered handle");
+    }
+
+    let ttl_secs = i64::from(ttl_hours.clamp(1, 168)) * 3600;
+    let mut guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_mut()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .create_one_time_invite(&invite_ep, ttl_secs)
+        .map_err(sanitize_user_error)
+}
+
+/// Exports this device's legacy `subrosa://bundle/...` token (fallback compatibility).
+///
+/// # Errors
+/// Returns an error if the profile is locked or no live receiving address exists yet.
+pub async fn export_my_contact_bundle() -> std::result::Result<String, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    if !unlocked.engine.has_live_endpoint() {
+        return Err(
+            "Bitte zuerst die Netzwerkverbindung starten, bis Status 'Bereit' erreicht ist."
+                .into(),
+        );
+    }
+    unlocked
+        .engine
+        .export_contact_bundle()
+        .map_err(sanitize_user_error)
+}
+
+/// Imports either a single-use `subrosa://invite/...` or legacy `subrosa://bundle/...` token,
+/// starts a group-backed 1:1 conversation, and triggers delivery.
+///
+/// # Errors
+/// Returns an error if the profile is locked or the invitation token is invalid/expired.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn add_contact_and_start_chat(
+    bundle_token: String,
+    title: Option<String>,
+) -> std::result::Result<ContactAddedDto, String> {
+    let custom_title = title
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+
+    let (conversation_id, contact_name, safety_code) = {
+        let mut guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_mut()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .accept_invite_or_bundle_and_start_chat(&bundle_token, custom_title.as_deref())
+            .map_err(sanitize_user_error)?
+    };
+
+    trigger_background_flush();
+    Ok(ContactAddedDto {
+        conversation_id,
+        contact_name,
+        safety_code,
+    })
+}
+
+/// Updates the local user's display pseudonym inside `SQLCipher`.
+///
+/// # Errors
+/// Returns an error if locked or the name is empty.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_local_display_name(display_name: String) -> std::result::Result<(), String> {
+    let mut guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_mut()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_local_display_name(&display_name)
+        .map_err(sanitize_user_error)
+}
+
+/// Sets or clears a local nickname override for the peer in a conversation.
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_contact_local_alias(
+    conversation_id: String,
+    alias: Option<String>,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_contact_local_alias(&conversation_id, alias.as_deref())
+        .map_err(sanitize_user_error)
+}
+
+/// Marks a contact verified or unverified after out-of-band fingerprint comparison.
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_contact_verified(
+    conversation_id: String,
+    verified: bool,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_contact_verified(&conversation_id, verified)
+        .map_err(sanitize_user_error)
+}
+
+/// Marks a specific remote account ID verified or unverified (used in multi-party group chats).
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn set_account_verified(
+    account_id: String,
+    verified: bool,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_account_verified(&account_id, verified)
+        .map_err(sanitize_user_error)
+}
+
+/// Creates a 3+ person serverless group chat from a title and 2+ single-use `subrosa://invite/...` tokens.
+///
+/// # Errors
+/// Returns an error if locked, input tokens are invalid/duplicate, or MLS setup fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn create_group_chat(
+    title: String,
+    invite_tokens: Vec<String>,
+) -> std::result::Result<GroupCreatedDto, String> {
+    let clean_title = title.trim().to_owned();
+    let (conversation_id, member_count) = {
+        let mut guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_mut()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .create_group_from_invites(&clean_title, &invite_tokens)
+            .map_err(sanitize_user_error)?
+    };
+    trigger_background_flush();
+    Ok(GroupCreatedDto {
+        conversation_id,
+        title: clean_title,
+        member_count,
+    })
+}
+
+/// Adds a new member to an existing group chat using their single-use `subrosa://invite/...` token.
+///
+/// # Errors
+/// Returns an error if locked, the conversation is not a group, or the invite is invalid/duplicate.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn add_group_member(
+    conversation_id: String,
+    invite_token: String,
+) -> std::result::Result<String, String> {
+    let added_name = {
+        let mut guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_mut()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .add_member_to_group_by_invite(&conversation_id, &invite_token)
+            .map_err(sanitize_user_error)?
+    };
+    trigger_background_flush();
+    Ok(added_name)
+}
+
+/// Lists all active participant accounts (self + verified/unverified peers) for a conversation.
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_conversation_members(
+    conversation_id: String,
+) -> std::result::Result<Vec<GroupMemberDto>, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    build_group_member_dtos(&unlocked.engine, &conversation_id).map_err(sanitize_user_error)
+}
+
+/// Cleanly deletes a conversation, its messages, queue items, `OpenMLS` state, and optionally unreferenced contacts.
+///
+/// # Errors
+/// Returns an error if locked or cleanup fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn delete_conversation(
+    conversation_id: String,
+    delete_contact: bool,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .delete_conversation(&conversation_id, delete_contact)
+        .map_err(sanitize_user_error)
+}
+
+/// Marks unseen incoming messages in `conversation_id` as read and, if enabled, queues E2EE read receipts.
+///
+/// # Errors
+/// Returns an error if locked or MLS encryption fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn mark_conversation_read(
+    conversation_id: String,
+) -> std::result::Result<u32, String> {
+    let emitted = {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .mark_conversation_read(&conversation_id)
+            .map_err(sanitize_user_error)?
+    };
+    if emitted > 0 {
+        trigger_background_flush();
+    }
+    Ok(u32::try_from(emitted).unwrap_or(u32::MAX))
+}
+
+/// Enables or disables sending/displaying E2EE read receipts (Signal/Threema symmetry rule).
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+pub async fn set_read_receipts_enabled(enabled: bool) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_read_receipts_enabled(enabled)
+        .map_err(sanitize_user_error)
+}
+
+/// Exports an encrypted, self-contained `*.subrosa-backup` file.
+///
+/// # Errors
+/// Returns an error if the profile is locked, password is too short, or sealing/write fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn export_account_backup(
+    file_path: String,
+    backup_password: String,
+    include_chat_archive: bool,
+) -> std::result::Result<(), String> {
+    if backup_password.chars().count() < 10 {
+        return Err("Das Backup-Passwort muss mindestens 10 Zeichen lang sein.".into());
+    }
+    let payload = {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .build_backup_payload(include_chat_archive)
+            .map_err(sanitize_user_error)?
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let container = seal_backup_container(
+            &payload,
+            &SecretString::from(backup_password),
+            BackupKdfParams::production_default(),
+        )?;
+        let out_path = PathBuf::from(file_path);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_path, container)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Interner Fehler beim Backup-Export.".to_owned())?
+    .map_err(sanitize_user_error)
+}
+
+/// Resolves a message paused by the safe fork rule (`paused_membership_changed`).
+///
+/// # Errors
+/// Returns an error if locked, missing, or re-encryption fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn resolve_paused_message(
+    message_id: String,
+    resend: bool,
+) -> std::result::Result<(), String> {
+    {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        unlocked
+            .engine
+            .resolve_paused_message(&message_id, resend)
+            .map_err(sanitize_user_error)?;
+    }
+    if resend {
+        trigger_background_flush();
+    }
+    Ok(())
+}
+
+/// Lists all conversations sorted by most recent activity.
+///
+/// # Errors
+/// Returns an error if the profile is locked or storage fails.
+pub async fn list_conversations() -> std::result::Result<Vec<ConversationDto>, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    list_conversation_dtos(&unlocked.engine).map_err(sanitize_user_error)
+}
+
+/// Lists all messages inside a conversation in chronological order.
+///
+/// # Errors
+/// Returns an error if the profile is locked or storage fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn list_messages(
+    conversation_id: String,
+) -> std::result::Result<Vec<MessageDto>, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    list_message_dtos(&unlocked.engine, &conversation_id).map_err(sanitize_user_error)
+}
+
+/// Encrypts a pure-text message with MLS + PQ-hybrid outer envelope, queues it locally,
+/// and initiates background delivery if online.
+///
+/// # Errors
+/// Returns an error if the message is empty, the profile is locked, or encryption fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn send_text_message(
+    conversation_id: String,
+    body_text: String,
+) -> std::result::Result<MessageDto, String> {
+    let trimmed = body_text.trim();
+    if trimmed.is_empty() {
+        return Err("Leere Nachrichten können nicht gesendet werden.".into());
+    }
+
+    let created = {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        let message_id = unlocked
+            .engine
+            .queue_text_message(&conversation_id, trimmed)
+            .map_err(sanitize_user_error)?;
+        list_message_dtos(&unlocked.engine, &conversation_id)
+            .map_err(sanitize_user_error)?
+            .into_iter()
+            .find(|m| m.message_id == message_id)
+            .ok_or_else(|| "Gesendete Nachricht wurde nicht gefunden.".to_owned())?
+    };
+
+    trigger_background_flush();
+    Ok(created)
+}
+
+/// Immediately flushes all due outbound queue entries when connected.
+///
+/// # Errors
+/// Returns an error if the profile is locked, offline, or queue processing fails.
+pub async fn sync_now() -> std::result::Result<SyncStatsDto, String> {
+    let transport = {
+        let net = session().network.lock().await;
+        net.transport.clone()
+    }
+    .ok_or_else(|| "Keine aktive Netzwerkverbindung.".to_owned())?;
+
+    let _flush_guard = session().flush_lock.lock().await;
+    {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        let now = current_unix_ts();
+        unlocked
+            .engine
+            .storage()
+            .recover_stuck_in_flight(now)
+            .map_err(sanitize_user_error)?;
+        unlocked
+            .engine
+            .storage()
+            .reset_pending_backoff(now)
+            .map_err(sanitize_user_error)?;
+    }
+
+    let stats = flush_unlocked(&transport)
+        .await
+        .map_err(sanitize_user_error)?;
+    Ok(SyncStatsDto {
+        attempted: u32::try_from(stats.attempted).unwrap_or(u32::MAX),
+        delivered: u32::try_from(stats.acked).unwrap_or(u32::MAX),
+        retried: u32::try_from(stats.retried).unwrap_or(u32::MAX),
+        failed_permanent: u32::try_from(stats.failed_permanent).unwrap_or(u32::MAX),
+    })
+}
+
+/// Loads saved network & corporate proxy settings (excluding the secret proxy password).
+///
+/// # Errors
+/// Returns an error if the profile is locked or persisted config is malformed.
+pub async fn get_network_settings() -> std::result::Result<NetworkSettingsDto, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    let cfg = unlocked
+        .engine
+        .load_network_config()
+        .map_err(sanitize_user_error)?;
+    let (proxy_enabled, proxy_host, proxy_port, proxy_username, has_proxy_password) =
+        match cfg.proxy {
+            Some(p) => (
+                true,
+                Some(p.host),
+                Some(p.port),
+                p.username,
+                p.password.is_some(),
+            ),
+            None => (false, None, None, None, false),
+        };
+    Ok(NetworkSettingsDto {
+        transport_mode: cfg.mode.as_str().to_owned(),
+        bridge_lines: cfg.bridge_lines,
+        pt_binary_path: cfg
+            .pt_binary_path
+            .map(|p| p.to_string_lossy().into_owned()),
+        proxy_enabled,
+        proxy_host,
+        proxy_port,
+        proxy_username,
+        has_proxy_password,
+    })
+}
+
+/// Validates and persists updated transport / bridge / proxy settings inside `SQLCipher`.
+///
+/// # Errors
+/// Returns an error if bridge syntax or proxy fields are invalid, or if the profile is locked.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn save_network_settings(
+    dto: NetworkSettingsDto,
+    proxy_password: Option<String>,
+    keep_existing_password: bool,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+
+    let existing_password = if keep_existing_password && proxy_password.is_none() {
+        unlocked
+            .engine
+            .storage()
+            .get_network_settings()
+            .map_err(sanitize_user_error)?
+            .and_then(|rec| rec.proxy_password)
+    } else {
+        proxy_password.filter(|s| !s.is_empty())
+    };
+
+    let mut cfg = network_config_from_dto(dto, existing_password).map_err(sanitize_user_error)?;
+    if cfg.pt_binary_path.is_none() {
+        cfg.pt_binary_path = default_lyrebird_path();
+    }
+    validate_network_config(&cfg).map_err(sanitize_user_error)?;
+    unlocked
+        .engine
+        .save_network_config(&cfg)
+        .map_err(sanitize_user_error)
+}
+
+fn trigger_background_flush() {
+    session().flush_notify.notify_one();
+}
+
+async fn flush_with_transport(
+    transport: &Arc<SubrosaTransport>,
+) -> Result<crate::queue::QueueBatchStats> {
+    let _flush_guard = session().flush_lock.lock().await;
+    flush_unlocked(transport).await
+}
+
+async fn flush_unlocked(
+    transport: &Arc<SubrosaTransport>,
+) -> Result<crate::queue::QueueBatchStats> {
+    let mut total = crate::queue::QueueBatchStats::default();
+    for _ in 0..MAX_FLUSH_PASSES {
+        let now = current_unix_ts();
+        let prepared = {
+            let guard = session().profile.lock().await;
+            let Some(ref unlocked) = *guard else {
+                break;
+            };
+            unlocked
+                .engine
+                .storage()
+                .recover_stale_in_flight(now.saturating_sub(90), now)?;
+            prepare_due_outbound_batch(unlocked.engine.storage(), now, MAX_OUTBOUND_BATCH)?
+        };
+        if prepared.is_empty() {
+            break;
+        }
+
+        let mut outcomes = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let outcome = match &item.target {
+                PreparedTarget::Invalid(code) => OutboundAttemptResult::Permanent(code),
+                PreparedTarget::Ready(endpoint) => {
+                    match transport.send_frame(endpoint, &item.padded_payload).await {
+                        Ok(()) => OutboundAttemptResult::Acked,
+                        Err(SubrosaError::Padding(_) | SubrosaError::InvalidEndpoint) => {
+                            OutboundAttemptResult::Permanent("invalid_frame_or_endpoint")
+                        }
+                        Err(_) => OutboundAttemptResult::Transient("transport_unreachable"),
+                    }
+                }
+            };
+            outcomes.push((item, outcome));
+        }
+
+        let finish_ts = current_unix_ts();
+        let pass_stats = {
+            let guard = session().profile.lock().await;
+            let Some(ref unlocked) = *guard else {
+                break;
+            };
+            finalize_outbound_batch(unlocked.engine.storage(), &outcomes, finish_ts)?
+        };
+        total.attempted += pass_stats.attempted;
+        total.acked += pass_stats.acked;
+        total.retried += pass_stats.retried;
+        total.failed_permanent += pass_stats.failed_permanent;
+        if pass_stats.acked == 0 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn validate_network_config(cfg: &NetworkConfig) -> Result<()> {
+    if let Some(ref proxy) = cfg.proxy {
+        let _ = build_proxy_protocol(proxy)?;
+    }
+    if cfg.mode != TransportMode::Direct {
+        if cfg.bridge_lines.is_empty() {
+            return Err(SubrosaError::BridgeConfig(
+                "Für den Brücken-Modus ist mindestens eine Brücken-Zeile erforderlich.",
+            ));
+        }
+        for line in &cfg.bridge_lines {
+            let _ = parse_bridge_line(cfg.mode, line)?;
+        }
+        let Some(ref pt_path) = cfg.pt_binary_path else {
+            return Err(SubrosaError::BridgeConfig(
+                "Kein Transport-Modul (subrosa-pt) gefunden.",
+            ));
+        };
+        if !pt_path.is_file() {
+            return Err(SubrosaError::BridgeConfig(
+                "Der angegebene Pfad zum Transport-Modul existiert nicht.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn sanitize_user_error(err: SubrosaError) -> String {
+    match err {
+        SubrosaError::InvalidMasterPassword | SubrosaError::Keystore(_) => {
+            "Entsperren fehlgeschlagen (falsches Passwort oder beschädigte Datei).".into()
+        }
+        SubrosaError::UnsupportedKeystoreBackend(_) => {
+            "Dieses Schlüsselmodul wird auf dieser Plattform noch nicht unterstützt.".into()
+        }
+        SubrosaError::InvalidEndpoint => {
+            "Ungültige Kontakt-Einladung (Empfangsadresse ungültig).".into()
+        }
+        SubrosaError::BridgeConfig(msg) | SubrosaError::ProxyConfig(msg) => {
+            format!("Netzwerkkonfiguration ungültig: {msg}")
+        }
+        SubrosaError::Serialization(code) => match code {
+            "empty_group_title" => "Bitte einen Gruppennamen eingeben.".into(),
+            "group_requires_two_invites" => {
+                "Für eine Gruppe sind mindestens zwei gültige Einladungs-Tokens erforderlich."
+                    .into()
+            }
+            "duplicate_group_member" => {
+                "Jedes Gruppenmitglied muss ein eindeutiges Einladungs-Token eines anderen Kontakts verwenden."
+                    .into()
+            }
+            "self_invite" => {
+                "Du kannst deine eigene Einladung nicht für dich selbst einlösen.".into()
+            }
+            "target_not_group" => {
+                "Neue Mitglieder können nur zu Gruppen hinzugefügt werden.".into()
+            }
+            _ => "Die Einladung oder Datei konnte nicht gelesen werden (oder ist abgelaufen)."
+                .into(),
+        },
+        SubrosaError::Padding(_) | SubrosaError::Crypto(_) | SubrosaError::Mls(_) => {
+            "Kryptographischer Protokollfehler.".into()
+        }
+        SubrosaError::Storage(_) | SubrosaError::Queue(_) => {
+            "Lokaler Speicherfehler (prüfen Sie Passwort, Zielordner und Speicherplatz).".into()
+        }
+        SubrosaError::Transport(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("clock")
+                || lower.contains("skew")
+                || lower.contains("expired")
+                || lower.contains("not yet valid")
+            {
+                "Systemzeit prüfen: Uhrzeitabweichung verhindert den Verbindungsaufbau.".into()
+            } else if lower.contains(".lock")
+                || lower.contains("locked")
+                || lower.contains("in use")
+            {
+                "Netzwerk-Statusdatei ist noch belegt (bitte kurz warten und erneut verbinden)."
+                    .into()
+            } else if lower.contains("proxy") || lower.contains("407") {
+                "Proxy-Verbindung fehlgeschlagen (Host, Port oder Zugangsdaten prüfen).".into()
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                "Zeitüberschreitung beim Verbindungsaufbau (bei blockiertem Netz ggf. Brücke aktivieren)."
+                    .into()
+            } else if lower.contains("bootstrap")
+                || lower.contains("guard")
+                || lower.contains("directory")
+                || lower.contains("consensus")
+            {
+                "Netzwerk-Bootstrap fehlgeschlagen (Internetverbindung oder Brücken-Einstellungen prüfen)."
+                    .into()
+            } else {
+                "Verbindungsaufbau über das Overlay-Netzwerk fehlgeschlagen.".into()
+            }
+        }
+        SubrosaError::Io(_) => "Dateisystemfehler beim Zugriff auf das Verzeichnis.".into(),
+    }
+}
+
+pub(crate) fn list_conversation_dtos(engine: &SubrosaEngine) -> Result<Vec<ConversationDto>> {
+    let storage = engine.storage();
+    let contacts = storage.list_contacts()?;
+    let local_account_id = engine.local_account_id();
+    let records: Vec<ConversationRecord> = storage.list_conversations()?;
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let peer_contact = storage
+            .list_active_members(&rec.conversation_id)?
+            .into_iter()
+            .find(|m| m.account_id != local_account_id)
+            .and_then(|m| contacts.iter().find(|c| c.account_id == m.account_id));
+
+        let title = if let Some(contact) = peer_contact
+            && rec.ui_kind == "direct"
+        {
+            Some(
+                contact
+                    .local_alias
+                    .clone()
+                    .unwrap_or_else(|| contact.display_name.clone()),
+            )
+        } else {
+            rec.title.clone()
+        };
+
+        let trust_state = engine.get_conversation_trust_state(&rec.conversation_id)?;
+        let member_count = engine.count_conversation_accounts(&rec.conversation_id)?;
+        let safety_code = engine.compute_conversation_safety_code(&rec.conversation_id)?;
+        let safety_emojis = engine.compute_conversation_safety_emojis(&rec.conversation_id)?;
+
+        out.push(ConversationDto {
+            conversation_id: rec.conversation_id,
+            ui_kind: rec.ui_kind,
+            title,
+            current_epoch: rec.current_epoch,
+            state: rec.state,
+            trust_state,
+            member_count,
+            safety_code,
+            safety_emojis,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_message_dtos(
+    engine: &SubrosaEngine,
+    conversation_id: &str,
+) -> Result<Vec<MessageDto>> {
+    let storage = engine.storage();
+    let local_device_id = engine.local_device_id();
+    let local_display_name = engine.display_name().to_owned();
+    let receipts_enabled = engine.read_receipts_enabled().unwrap_or(true);
+    let contacts = storage.list_contacts()?;
+    let records: Vec<MessageRecord> = storage.list_messages(conversation_id)?;
+    Ok(records
+        .into_iter()
+        .map(|r| {
+            let is_outgoing = r.sender_device_id == local_device_id;
+            let sender_display_name = if r.delivery_status == "system_notice" {
+                None
+            } else if is_outgoing {
+                Some(local_display_name.clone())
+            } else {
+                contacts
+                    .iter()
+                    .find(|c| c.account_id == r.sender_account_id)
+                    .map(|c| {
+                        c.local_alias
+                            .clone()
+                            .unwrap_or_else(|| c.display_name.clone())
+                    })
+            };
+            MessageDto {
+                message_id: r.message_id,
+                conversation_id: r.conversation_id,
+                sender_account_id: r.sender_account_id,
+                sender_device_id: r.sender_device_id,
+                sender_display_name,
+                is_outgoing,
+                body_text: r.body_text,
+                delivery_status: r.delivery_status,
+                created_at: r.created_at,
+                delivered_at: r.delivered_at,
+                read_at: if receipts_enabled { r.read_at } else { None },
+            }
+        })
+        .collect())
+}
+
+fn build_group_member_dtos(
+    engine: &SubrosaEngine,
+    conversation_id: &str,
+) -> Result<Vec<GroupMemberDto>> {
+    let storage = engine.storage();
+    let local_acc = engine.local_account_id();
+    let local_root = engine.local_root_pubkey();
+    let contacts = storage.list_contacts()?;
+    let mut seen_accounts = BTreeSet::new();
+    let mut out = vec![GroupMemberDto {
+        account_id: local_acc.to_owned(),
+        display_name: engine.display_name().to_owned(),
+        is_self: true,
+        trust_state: "verified".into(),
+        safety_code: None,
+        safety_emojis: None,
+    }];
+    seen_accounts.insert(local_acc.to_owned());
+
+    for m in storage.list_active_members(conversation_id)? {
+        if !seen_accounts.insert(m.account_id.clone()) {
+            continue;
+        }
+        if let Some(c) = contacts.iter().find(|c| c.account_id == m.account_id) {
+            out.push(GroupMemberDto {
+                account_id: c.account_id.clone(),
+                display_name: c
+                    .local_alias
+                    .clone()
+                    .unwrap_or_else(|| c.display_name.clone()),
+                is_self: false,
+                trust_state: c.trust_state.clone(),
+                safety_code: Some(compute_verification_code(local_root, &c.root_signing_pubkey)),
+                safety_emojis: Some(compute_verification_emojis(
+                    local_root,
+                    &c.root_signing_pubkey,
+                )),
+            });
+        } else {
+            out.push(GroupMemberDto {
+                account_id: m.account_id.clone(),
+                display_name: m.account_id,
+                is_self: false,
+                trust_state: "unverified".into(),
+                safety_code: None,
+                safety_emojis: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn network_config_from_dto(
+    dto: NetworkSettingsDto,
+    proxy_password: Option<String>,
+) -> Result<NetworkConfig> {
+    let mode = TransportMode::parse(&dto.transport_mode)?;
+    let proxy = if dto.proxy_enabled {
+        Some(ProxyConfig {
+            scheme: "http".into(),
+            host: dto.proxy_host.unwrap_or_default().trim().to_owned(),
+            port: dto.proxy_port.unwrap_or(0),
+            username: dto
+                .proxy_username
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty()),
+            password: proxy_password.map(SecretString::from),
+        })
+    } else {
+        None
+    };
+    let bridge_lines = dto
+        .bridge_lines
+        .into_iter()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let pt_binary_path = dto
+        .pt_binary_path
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+
+    Ok(NetworkConfig {
+        mode,
+        bridge_lines,
+        pt_binary_path,
+        proxy,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn api_session_lifecycle_unlock_settings_lock_and_wrong_password()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        assert!(!is_profile_initialized(dir_str.clone()));
+
+        let status = unlock_with_argon2_params(
+            dir_str.clone(),
+            "CorrectHorseBatteryStaple!".into(),
+            "Alice".into(),
+            "TestMac".into(),
+            false,
+            Argon2Params::fast_for_tests(),
+        )
+        .await?;
+        assert!(status.unlocked);
+        assert!(status.profile_exists);
+        assert_eq!(status.display_name.as_deref(), Some("Alice"));
+        assert!(status.endpoint_ready);
+        assert!(is_profile_initialized(dir_str.clone()));
+
+        save_network_settings(
+            NetworkSettingsDto {
+                transport_mode: "direct".into(),
+                bridge_lines: Vec::new(),
+                pt_binary_path: None,
+                proxy_enabled: true,
+                proxy_host: Some("127.0.0.1".into()),
+                proxy_port: Some(8080),
+                proxy_username: Some("corp".into()),
+                has_proxy_password: false,
+            },
+            Some("proxy-pass".into()),
+            false,
+        )
+        .await?;
+
+        let loaded = get_network_settings().await?;
+        assert!(loaded.proxy_enabled);
+        assert_eq!(loaded.proxy_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(loaded.proxy_port, Some(8080));
+        assert!(loaded.has_proxy_password);
+
+        // One-time invite requires an active transport connection.
+        assert!(create_one_time_invite(24).await.is_err());
+
+        lock_profile().await?;
+        let locked_status = get_profile_status(dir_str.clone()).await;
+        assert!(!locked_status.unlocked);
+        assert!(locked_status.profile_exists);
+
+        assert!(
+            unlock_with_argon2_params(
+                dir_str.clone(),
+                "WrongPassword123".into(),
+                "Alice".into(),
+                "TestMac".into(),
+                false,
+                Argon2Params::fast_for_tests(),
+            )
+            .await
+            .is_err()
+        );
+
+        let re_status = unlock_with_argon2_params(
+            dir_str,
+            "CorrectHorseBatteryStaple!".into(),
+            String::new(),
+            String::new(),
+            false,
+            Argon2Params::fast_for_tests(),
+        )
+        .await?;
+        assert!(re_status.unlocked);
+        lock_profile().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_user_error_categorizes_transport_causes_without_leaks() {
+        let lock_msg = sanitize_user_error(SubrosaError::Transport(
+            "state.lock is already in use".into(),
+        ));
+        assert!(lock_msg.contains("belegt"));
+
+        let clock_msg = sanitize_user_error(SubrosaError::Transport(
+            "certificate expired due to clock skew".into(),
+        ));
+        assert!(clock_msg.contains("Systemzeit"));
+
+        let proxy_msg = sanitize_user_error(SubrosaError::Transport(
+            "proxy 10.0.0.1 returned HTTP 407".into(),
+        ));
+        assert!(proxy_msg.contains("Proxy"));
+        assert!(!proxy_msg.contains("10.0.0.1"));
+
+        let timeout_msg = sanitize_user_error(SubrosaError::Transport(
+            "stream connect timed out for aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion".into(),
+        ));
+        assert!(timeout_msg.contains("Zeitüberschreitung"));
+        assert!(!timeout_msg.contains("aaaa"));
+
+        let boot_msg = sanitize_user_error(SubrosaError::Transport(
+            "bootstrap failed: unable to build guard circuit".into(),
+        ));
+        assert!(boot_msg.contains("Bootstrap"));
+    }
+}

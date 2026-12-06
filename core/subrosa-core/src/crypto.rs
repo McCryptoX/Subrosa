@@ -1,0 +1,605 @@
+//! Post-quantum hybrid cryptography (`NSA CNSA 2.0+`), 4-KB fixed-block padding, and device keys.
+//!
+//! Uses only audited crates: `ml-kem` (FIPS 203 ML-KEM-1024), `ml-dsa` (FIPS 204 ML-DSA-87),
+//! `x25519-dalek`, `ed25519-dalek`, `aes-gcm` (AES-256-GCM), `hkdf`, `sha2` (SHA-512), `subtle`, `zeroize`.
+
+use std::fmt;
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit as AeadKeyInit, Payload},
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
+use ml_kem::{
+    Decapsulate, Encapsulate, EncapsulationKey, FromSeed, KeyExport, MlKem1024, Seed as MlKemSeed,
+    TryKeyInit,
+};
+use rand::Rng;
+use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::{Result, SubrosaError};
+
+/// Fixed transport block size in bytes (4 KB) to resist packet-size traffic analysis.
+pub const FRAME_BLOCK_SIZE: usize = 4096;
+
+/// Outer PQ-hybrid wire envelope version (`2` = CNSA 2.0+ AES-256-GCM + HKDF-SHA512).
+pub const ENVELOPE_VERSION: u8 = 2;
+
+/// Encapsulation key size for ML-KEM-1024 (FIPS 203).
+pub const MLKEM1024_EK_LEN: usize = 1568;
+
+/// Ciphertext size for ML-KEM-1024 (FIPS 203).
+pub const MLKEM1024_CT_LEN: usize = 1568;
+
+/// X25519 public key length.
+pub const X25519_PK_LEN: usize = 32;
+
+/// AES-256-GCM nonce length (96-bit).
+pub const AES_GCM_NONCE_LEN: usize = 12;
+
+/// AES-GCM authentication tag length.
+pub const AEAD_TAG_LEN: usize = 16;
+
+/// Envelope header length: version (1) + `ct_mlkem1024` (1568) + `eph_x25519_pk` (32) + nonce (12).
+pub const ENVELOPE_HEADER_LEN: usize = 1 + MLKEM1024_CT_LEN + X25519_PK_LEN + AES_GCM_NONCE_LEN;
+
+/// Total cryptographic overhead per outer PQ-hybrid frame (header + AEAD tag).
+pub const ENVELOPE_OVERHEAD_LEN: usize = ENVELOPE_HEADER_LEN + AEAD_TAG_LEN;
+
+const MLKEM_SEED_INFO: &[u8] = b"subrosa-mlkem1024-seed-cnsa2-v2";
+const X25519_SEED_INFO: &[u8] = b"subrosa-x25519-transport-cnsa2-v2";
+const ED25519_SEED_INFO: &[u8] = b"subrosa-ed25519-device-cnsa2-v2";
+const ENVELOPE_SALT: &[u8] = b"subrosa-cnsa2-envelope-v2";
+
+/// Pads arbitrary `payload` into a smallest non-zero multiple of [`FRAME_BLOCK_SIZE`] (4 KB).
+///
+/// Format: `[payload_len: u32 BE] || payload || random_padding_bytes`.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] if `payload.len()` exceeds `u32::MAX` or overflows block sizing.
+pub fn pad_to_block_size(payload: &[u8]) -> Result<Vec<u8>> {
+    let payload_len_u32 =
+        u32::try_from(payload.len()).map_err(|_| SubrosaError::Padding("payload too large"))?;
+    let min_len = 4usize
+        .checked_add(payload.len())
+        .ok_or(SubrosaError::Padding("length overflow"))?;
+    let block_count = min_len.div_ceil(FRAME_BLOCK_SIZE).max(1);
+    let total_len = block_count
+        .checked_mul(FRAME_BLOCK_SIZE)
+        .ok_or(SubrosaError::Padding("block size overflow"))?;
+
+    let mut out = vec![0u8; total_len];
+    out[..4].copy_from_slice(&payload_len_u32.to_be_bytes());
+    out[4..4 + payload.len()].copy_from_slice(payload);
+    if 4 + payload.len() < total_len {
+        rand::rng().fill_bytes(&mut out[4 + payload.len()..]);
+    }
+    Ok(out)
+}
+
+/// Removes [`FRAME_BLOCK_SIZE`] padding and validates block alignment and length bounds.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] if `padded` is empty, not 4-KB aligned, or malformed.
+pub fn unpad_from_block_size(padded: &[u8]) -> Result<Vec<u8>> {
+    if padded.is_empty() || !padded.len().is_multiple_of(FRAME_BLOCK_SIZE) {
+        return Err(SubrosaError::Padding(
+            "payload is not aligned to 4096-byte blocks",
+        ));
+    }
+    let len_bytes: [u8; 4] = padded[..4]
+        .try_into()
+        .map_err(|_| SubrosaError::Padding("missing length prefix"))?;
+    let payload_len = usize::try_from(u32::from_be_bytes(len_bytes))
+        .map_err(|_| SubrosaError::Padding("invalid payload length"))?;
+    let end = 4usize
+        .checked_add(payload_len)
+        .ok_or(SubrosaError::Padding("length prefix overflow"))?;
+    if end > padded.len() {
+        return Err(SubrosaError::Padding("declared length exceeds block size"));
+    }
+    Ok(padded[4..end].to_vec())
+}
+
+/// Public transport key bundle for ML-KEM-1024 + X25519 hybrid encapsulation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PqTransportPublicKey {
+    /// FIPS 203 ML-KEM-1024 encapsulation key bytes (1568 bytes).
+    pub mlkem1024_ek: Vec<u8>,
+    /// X25519 static public key bytes (32 bytes).
+    pub x25519_pk: [u8; X25519_PK_LEN],
+}
+
+impl fmt::Debug for PqTransportPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqTransportPublicKey")
+            .field("mlkem1024_ek_len", &self.mlkem1024_ek.len())
+            .field("x25519_pk_len", &self.x25519_pk.len())
+            .finish()
+    }
+}
+
+/// Private transport keypair for ML-KEM-1024 + X25519 hybrid decapsulation.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PqTransportKeypair {
+    mlkem_seed: [u8; 64],
+    x25519_sk: [u8; 32],
+    #[zeroize(skip)]
+    public: PqTransportPublicKey,
+}
+
+impl PqTransportKeypair {
+    /// Derives a deterministic ML-KEM-1024 + X25519 keypair from a 32-byte device root seed.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Crypto`] if HKDF expansion fails.
+    pub fn from_device_seed(device_seed: &[u8; 32]) -> Result<Self> {
+        let hkdf = Hkdf::<Sha512>::new(None, device_seed);
+
+        let mut mlkem_seed = [0u8; 64];
+        hkdf.expand(MLKEM_SEED_INFO, &mut mlkem_seed)
+            .map_err(|_| SubrosaError::Crypto("ml-kem seed expansion failed"))?;
+
+        let mut x25519_secret_bytes = [0u8; 32];
+        hkdf.expand(X25519_SEED_INFO, &mut x25519_secret_bytes)
+            .map_err(|_| SubrosaError::Crypto("x25519 seed expansion failed"))?;
+
+        let (_, ek) = MlKem1024::from_seed(&MlKemSeed::from(mlkem_seed));
+        let ek_bytes = ek.to_bytes().to_vec();
+
+        let static_secret = X25519StaticSecret::from(x25519_secret_bytes);
+        let x25519_public_bytes = X25519PublicKey::from(&static_secret).to_bytes();
+
+        Ok(Self {
+            mlkem_seed,
+            x25519_sk: x25519_secret_bytes,
+            public: PqTransportPublicKey {
+                mlkem1024_ek: ek_bytes,
+                x25519_pk: x25519_public_bytes,
+            },
+        })
+    }
+
+    /// Generates a fresh random PQ-hybrid transport keypair.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Crypto`] if derivation fails.
+    pub fn generate_random() -> Result<Self> {
+        let mut seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        let kp = Self::from_device_seed(&seed);
+        seed.zeroize();
+        kp
+    }
+
+    /// Returns the public encapsulation keys.
+    #[must_use]
+    pub const fn public_key(&self) -> &PqTransportPublicKey {
+        &self.public
+    }
+
+    /// Decapsulates and decrypts a 4-KB-aligned outer PQ-hybrid wire frame.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Padding`] or [`SubrosaError::Crypto`] on malformed frames,
+    /// invalid authentication tags, or recipient mismatch.
+    pub fn open_envelope(&self, frame: &[u8]) -> Result<Vec<u8>> {
+        open_pq_envelope(self, frame)
+    }
+}
+
+impl fmt::Debug for PqTransportKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqTransportKeypair")
+            .field("mlkem_seed", &"[REDACTED]")
+            .field("x25519_sk", &"[REDACTED]")
+            .field("public", &self.public)
+            .finish()
+    }
+}
+
+/// Device Ed25519 signing keypair with redacted `Debug` and zeroized seed material.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DeviceSigningKey {
+    seed: [u8; 32],
+}
+
+impl DeviceSigningKey {
+    /// Deterministically derives an Ed25519 signing key from a 32-byte device root seed.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Crypto`] if HKDF expansion fails.
+    pub fn from_device_seed(device_seed: &[u8; 32]) -> Result<Self> {
+        let hkdf = Hkdf::<Sha512>::new(None, device_seed);
+        let mut seed = [0u8; 32];
+        hkdf.expand(ED25519_SEED_INFO, &mut seed)
+            .map_err(|_| SubrosaError::Crypto("ed25519 seed expansion failed"))?;
+        Ok(Self { seed })
+    }
+
+    /// Returns the 32-byte Ed25519 verifying public key.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        let sk = SigningKey::from_bytes(&self.seed);
+        sk.verifying_key().to_bytes()
+    }
+
+    /// Signs `message` with Ed25519.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        let sk = SigningKey::from_bytes(&self.seed);
+        sk.sign(message).to_bytes()
+    }
+
+    /// Verifies an Ed25519 signature against `public_key`.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Crypto`] if the public key or signature is invalid.
+    pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<()> {
+        let vk = VerifyingKey::from_bytes(public_key)
+            .map_err(|_| SubrosaError::Crypto("invalid ed25519 public key"))?;
+        let sig = Signature::from_bytes(signature);
+        vk.verify(message, &sig)
+            .map_err(|_| SubrosaError::Crypto("ed25519 signature verification failed"))
+    }
+}
+
+impl fmt::Debug for DeviceSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceSigningKey")
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn derive_envelope_aead_key(
+    ss_mlkem: &[u8],
+    ss_x25519: &[u8],
+    recipient_ek: &[u8],
+    recipient_x25519: &[u8],
+    ct_mlkem: &[u8],
+    eph_x25519_pk: &[u8],
+    version: u8,
+) -> Result<[u8; 32]> {
+    let mut ikm = Vec::with_capacity(ss_mlkem.len() + ss_x25519.len());
+    ikm.extend_from_slice(ss_mlkem);
+    ikm.extend_from_slice(ss_x25519);
+
+    let hkdf = Hkdf::<Sha512>::new(Some(ENVELOPE_SALT), &ikm);
+    ikm.zeroize();
+
+    let mut info = Vec::with_capacity(
+        recipient_ek.len() + recipient_x25519.len() + ct_mlkem.len() + eph_x25519_pk.len() + 1,
+    );
+    info.extend_from_slice(recipient_ek);
+    info.extend_from_slice(recipient_x25519);
+    info.extend_from_slice(ct_mlkem);
+    info.extend_from_slice(eph_x25519_pk);
+    info.push(version);
+
+    let mut key = [0u8; 32];
+    hkdf.expand(&info, &mut key)
+        .map_err(|_| SubrosaError::Crypto("envelope key expansion failed"))?;
+    Ok(key)
+}
+
+/// Seals `plaintext` into a fixed-4-KB-aligned ML-KEM-1024 + X25519 + AES-256-GCM frame.
+///
+/// The returned wire frame is guaranteed to have length `k * 4096` (`k >= 1`).
+///
+/// # Errors
+/// Returns [`SubrosaError::Crypto`] or [`SubrosaError::Padding`] if encapsulation or sizing fails.
+pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    if recipient.mlkem1024_ek.len() != MLKEM1024_EK_LEN {
+        return Err(SubrosaError::Crypto("invalid ml-kem-1024 public key length"));
+    }
+    let plaintext_len_u32 =
+        u32::try_from(plaintext.len()).map_err(|_| SubrosaError::Padding("plaintext too large"))?;
+
+    let min_total = ENVELOPE_OVERHEAD_LEN
+        .checked_add(4)
+        .and_then(|v| v.checked_add(plaintext.len()))
+        .ok_or(SubrosaError::Padding("frame size overflow"))?;
+    let block_count = min_total.div_ceil(FRAME_BLOCK_SIZE).max(1);
+    let total_wire_len = block_count
+        .checked_mul(FRAME_BLOCK_SIZE)
+        .ok_or(SubrosaError::Padding("block size overflow"))?;
+    let inner_len = total_wire_len - ENVELOPE_OVERHEAD_LEN;
+
+    let mut inner_buf = vec![0u8; inner_len];
+    inner_buf[..4].copy_from_slice(&plaintext_len_u32.to_be_bytes());
+    inner_buf[4..4 + plaintext.len()].copy_from_slice(plaintext);
+    if 4 + plaintext.len() < inner_len {
+        rand::rng().fill_bytes(&mut inner_buf[4 + plaintext.len()..]);
+    }
+
+    let ek = EncapsulationKey::<MlKem1024>::new_from_slice(&recipient.mlkem1024_ek)
+        .map_err(|_| SubrosaError::Crypto("invalid ml-kem-1024 encapsulation key"))?;
+    let (ct_mlkem, mut ss_mlkem) = ek.encapsulate();
+
+    let ephemeral_secret = X25519StaticSecret::random();
+    let ephemeral_public = X25519PublicKey::from(&ephemeral_secret).to_bytes();
+    let recipient_x25519 = X25519PublicKey::from(recipient.x25519_pk);
+    let ss_x25519 = ephemeral_secret.diffie_hellman(&recipient_x25519);
+    if !ss_x25519.was_contributory() {
+        return Err(SubrosaError::Crypto(
+            "non-contributory x25519 shared secret",
+        ));
+    }
+
+    let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+
+    let mut header = Vec::with_capacity(ENVELOPE_HEADER_LEN);
+    header.push(ENVELOPE_VERSION);
+    header.extend_from_slice(ct_mlkem.as_slice());
+    header.extend_from_slice(&ephemeral_public);
+    header.extend_from_slice(&nonce_bytes);
+
+    let mut k_aead = derive_envelope_aead_key(
+        ss_mlkem.as_slice(),
+        ss_x25519.as_bytes(),
+        &recipient.mlkem1024_ek,
+        &recipient.x25519_pk,
+        ct_mlkem.as_slice(),
+        &ephemeral_public,
+        ENVELOPE_VERSION,
+    )?;
+    ss_mlkem.zeroize();
+    drop(ss_x25519);
+
+    let cipher = Aes256Gcm::new((&k_aead).into());
+    k_aead.zeroize();
+
+    let ciphertext_res = cipher.encrypt(
+        &Nonce::from(nonce_bytes),
+        Payload {
+            msg: &inner_buf,
+            aad: &header,
+        },
+    );
+    inner_buf.zeroize();
+    nonce_bytes.zeroize();
+
+    let ciphertext =
+        ciphertext_res.map_err(|_| SubrosaError::Crypto("envelope encryption failed"))?;
+
+    let mut frame = Vec::with_capacity(header.len() + ciphertext.len());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&ciphertext);
+    debug_assert_eq!(frame.len(), total_wire_len);
+    Ok(frame)
+}
+
+/// Decapsulates and decrypts a fixed-4-KB-aligned ML-KEM-1024 + X25519 + AES-256-GCM frame.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] or [`SubrosaError::Crypto`] if frame alignment,
+/// version, key encapsulation, or AEAD verification fails.
+pub fn open_pq_envelope(recipient: &PqTransportKeypair, frame: &[u8]) -> Result<Vec<u8>> {
+    if frame.is_empty() || !frame.len().is_multiple_of(FRAME_BLOCK_SIZE) {
+        return Err(SubrosaError::Padding(
+            "wire frame is not aligned to 4096-byte blocks",
+        ));
+    }
+    if frame.len() <= ENVELOPE_OVERHEAD_LEN {
+        return Err(SubrosaError::Crypto("wire frame shorter than header"));
+    }
+    let (header, ciphertext) = frame.split_at(ENVELOPE_HEADER_LEN);
+    let version = header[0];
+    if version != ENVELOPE_VERSION {
+        return Err(SubrosaError::Crypto("unsupported envelope version"));
+    }
+
+    let ct_mlkem_slice = &header[1..=MLKEM1024_CT_LEN];
+    let eph_x25519_slice = &header[1 + MLKEM1024_CT_LEN..1 + MLKEM1024_CT_LEN + X25519_PK_LEN];
+    let nonce_slice = &header[1 + MLKEM1024_CT_LEN + X25519_PK_LEN..ENVELOPE_HEADER_LEN];
+
+    let eph_x25519_arr: [u8; X25519_PK_LEN] = eph_x25519_slice
+        .try_into()
+        .map_err(|_| SubrosaError::Crypto("invalid ephemeral x25519 key"))?;
+    let nonce_arr: [u8; AES_GCM_NONCE_LEN] = nonce_slice
+        .try_into()
+        .map_err(|_| SubrosaError::Crypto("invalid aes-gcm nonce"))?;
+
+    let (dk, _) = MlKem1024::from_seed(&MlKemSeed::from(recipient.mlkem_seed));
+    let mut ss_mlkem = dk
+        .decapsulate_slice(ct_mlkem_slice)
+        .map_err(|_| SubrosaError::Crypto("ml-kem decapsulation failed"))?;
+
+    let static_sk = X25519StaticSecret::from(recipient.x25519_sk);
+    let eph_pk = X25519PublicKey::from(eph_x25519_arr);
+    let ss_x25519 = static_sk.diffie_hellman(&eph_pk);
+    if !ss_x25519.was_contributory() {
+        return Err(SubrosaError::Crypto(
+            "non-contributory x25519 shared secret",
+        ));
+    }
+
+    let mut k_aead = derive_envelope_aead_key(
+        ss_mlkem.as_slice(),
+        ss_x25519.as_bytes(),
+        &recipient.public.mlkem1024_ek,
+        &recipient.public.x25519_pk,
+        ct_mlkem_slice,
+        eph_x25519_slice,
+        version,
+    )?;
+    ss_mlkem.zeroize();
+    drop(ss_x25519);
+
+    let cipher = Aes256Gcm::new((&k_aead).into());
+    k_aead.zeroize();
+
+    let mut inner_buf = cipher
+        .decrypt(
+            &Nonce::from(nonce_arr),
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| SubrosaError::Crypto("envelope authentication failed"))?;
+
+    if inner_buf.len() < 4 {
+        inner_buf.zeroize();
+        return Err(SubrosaError::Padding("inner buffer too short"));
+    }
+    let len_bytes: [u8; 4] = inner_buf[..4]
+        .try_into()
+        .map_err(|_| SubrosaError::Padding("missing inner length"))?;
+    let plaintext_len = usize::try_from(u32::from_be_bytes(len_bytes))
+        .map_err(|_| SubrosaError::Padding("invalid inner length"))?;
+    let end = 4usize
+        .checked_add(plaintext_len)
+        .ok_or(SubrosaError::Padding("inner length overflow"))?;
+    if end > inner_buf.len() {
+        inner_buf.zeroize();
+        return Err(SubrosaError::Padding("inner length exceeds decrypted block"));
+    }
+
+    let plaintext = inner_buf[4..end].to_vec();
+    inner_buf.zeroize();
+    Ok(plaintext)
+}
+
+/// Computes a symmetric, human-comparable 8-digit pairing/safety verification code (`XXXX-XXXX`).
+#[must_use]
+pub fn compute_verification_code(pk_a: &[u8], pk_b: &[u8]) -> String {
+    let (first, second) = if pk_a <= pk_b {
+        (pk_a, pk_b)
+    } else {
+        (pk_b, pk_a)
+    };
+    let mut hasher = Sha512::new();
+    hasher.update(b"subrosa-verify-cnsa2-v2");
+    hasher.update((first.len() as u64).to_be_bytes());
+    hasher.update(first);
+    hasher.update((second.len() as u64).to_be_bytes());
+    hasher.update(second);
+    let digest = hasher.finalize();
+
+    let hi = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
+    let lo = u32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]) % 10_000;
+    format!("{hi:04}-{lo:04}")
+}
+
+/// Constant-time comparison for manual verification codes.
+#[must_use]
+pub fn verify_code_constant_time(expected: &str, provided: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_respects_exact_4kb_boundaries() -> Result<()> {
+        for len in [0usize, 1, 4091, 4092, 4093, 8188, 8189] {
+            let input = vec![0xABu8; len];
+            let padded = pad_to_block_size(&input)?;
+            assert_ne!(padded, [] as [u8; 0]);
+            assert_eq!(padded.len() % FRAME_BLOCK_SIZE, 0);
+            if len <= 4092 {
+                assert_eq!(padded.len(), 4096);
+            } else if len <= 8188 {
+                assert_eq!(padded.len(), 8192);
+            } else {
+                assert_eq!(padded.len(), 12288);
+            }
+            let recovered = unpad_from_block_size(&padded)?;
+            assert_eq!(recovered, input);
+        }
+
+        assert!(matches!(
+            unpad_from_block_size(&[0u8; 4095]),
+            Err(SubrosaError::Padding(_))
+        ));
+        assert!(matches!(
+            unpad_from_block_size(&[]),
+            Err(SubrosaError::Padding(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pq_hybrid_envelope_roundtrip_and_tamper_rejection() -> Result<()> {
+        let alice = PqTransportKeypair::from_device_seed(&[0x01u8; 32])?;
+        let wrong_recipient = PqTransportKeypair::from_device_seed(&[0x02u8; 32])?;
+
+        for msg in [
+            b"".as_slice(),
+            b"hello subrosa".as_slice(),
+            &vec![0x5Cu8; 3000],
+        ] {
+            let wire = seal_pq_envelope(alice.public_key(), msg)?;
+            assert_eq!(wire.len() % FRAME_BLOCK_SIZE, 0);
+
+            let decrypted = open_pq_envelope(&alice, &wire)?;
+            assert_eq!(decrypted, msg);
+
+            assert!(matches!(
+                open_pq_envelope(&wrong_recipient, &wire),
+                Err(SubrosaError::Crypto(_))
+            ));
+
+            // Flip a bit in header (version, ct_mlkem, eph_x25519, nonce) and ciphertext/tag
+            for pos in [0, 10, 1575, 1605, ENVELOPE_HEADER_LEN + 5, wire.len() - 1] {
+                let mut tampered = wire.clone();
+                tampered[pos] ^= 0x01;
+                assert!(
+                    open_pq_envelope(&alice, &tampered).is_err(),
+                    "tamper at offset {pos} unexpectedly succeeded"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_and_verification_code_work_deterministically() -> Result<()> {
+        let signing = DeviceSigningKey::from_device_seed(&[0x77u8; 32])?;
+        let pk = signing.public_key_bytes();
+        let sig = signing.sign(b"subrosa-device-binding");
+        DeviceSigningKey::verify(&pk, b"subrosa-device-binding", &sig)?;
+        assert!(DeviceSigningKey::verify(&pk, b"tampered", &sig).is_err());
+
+        let dbg = format!("{signing:?}");
+        assert!(dbg.contains("[REDACTED]"));
+
+        let code_ab = compute_verification_code(&[1, 2, 3], &[4, 5, 6]);
+        let code_ba = compute_verification_code(&[4, 5, 6], &[1, 2, 3]);
+        assert_eq!(code_ab, code_ba);
+        assert_eq!(code_ab.len(), 9);
+        assert!(verify_code_constant_time(&code_ab, &code_ba));
+        assert!(!verify_code_constant_time(&code_ab, "0000-0000"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_contributory_x25519_keys() -> Result<()> {
+        let alice = PqTransportKeypair::from_device_seed(&[0x33u8; 32])?;
+        let mut weak_pk = alice.public_key().clone();
+        weak_pk.x25519_pk = [0u8; X25519_PK_LEN];
+        assert!(matches!(
+            seal_pq_envelope(&weak_pk, b"reject low order"),
+            Err(SubrosaError::Crypto(_))
+        ));
+
+        let mut valid_wire = seal_pq_envelope(alice.public_key(), b"tamper eph pk")?;
+        let eph_start = 1 + MLKEM1024_CT_LEN;
+        valid_wire[eph_start..eph_start + X25519_PK_LEN].fill(0);
+        assert!(matches!(
+            open_pq_envelope(&alice, &valid_wire),
+            Err(SubrosaError::Crypto(_))
+        ));
+        Ok(())
+    }
+}
