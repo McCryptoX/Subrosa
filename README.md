@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Flutter-3.50%2B-02569B?style=flat-square&logo=flutter" alt="Flutter UI" />
   </a>
   <a href="docs/SECURITY.md">
-    <img src="https://img.shields.io/badge/Crypto-NSA%20CNSA%202.0%2B%20%2F%20BSI%20Hybrid-059669?style=flat-square" alt="NSA CNSA 2.0+ / BSI Hybrid" />
+    <img src="https://img.shields.io/badge/Crypto-Targeting%20CNSA%202.0%20%2F%20BSI%20Hybrid-059669?style=flat-square" alt="Targeting CNSA 2.0 / BSI Hybrid" />
   </a>
   <a href="core/subrosa-core/Cargo.toml">
     <img src="https://img.shields.io/badge/Transport-Arti%200.49%20(Tor%20v3)-6d28d9?style=flat-square" alt="Embedded Arti Tor v3" />
@@ -44,7 +44,7 @@
 | :--- | :--- |
 | **Zero Central Infrastructure** | No relay servers, no discovery directories, no cloud backups, and no APNs/FCM push gateways. Direct P2P circuits over embedded [Arti](https://gitlab.torproject.org/tpo/core/arti) Tor v3 Onion Services. |
 | **Zero Metadata Footprint** | No phone numbers, emails, global usernames, or address book access. Accounts are generated 100% locally and offline. |
-| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption wrapped inside an outer hybrid `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope padded uniformly to 4,096 bytes. |
+| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption wrapped inside an outer static-per-device `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope aligned to 4,096-byte blocks (`k × 4,096 B`). |
 | **Strict Text-Only Scope** | Plain text messages and encrypted control/receipt envelopes only — no images, files, codecs, link previews, or WebViews. |
 | **Hard Core / UI Boundary** | 100% of crypto, MLS, SQLCipher storage, and networking lives inside [`core/subrosa-core`](core/subrosa-core); [`app/`](app/) holds zero security or protocol logic. |
 
@@ -95,7 +95,7 @@ open /Applications/Subrosa.app
 <details>
 <summary><strong>Deep Dive: Invites, Serverless MLS Fork Policy, Receipts & Backups</strong></summary>
 
-- **Single-Use Invites & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) active only while unconsumed invites remain. Each invite binds a 256-bit random `invite_secret`, a 24h TTL, and a post-quantum MLS `KeyPackage`. Missing, expired, or reused tokens are dropped silently without an ACK or oracle response.
+- **Single-Use Invites & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) active only while unconsumed invites remain. Each invite is shared as a copyable `subrosa://invite/...` text token (~20–25 KB base64url JSON carrying a 256-bit `invite_secret`, 24h TTL, full PQ `KeyPackage`, and dual-signed `DeviceCert`; compact ~120 B QR rendezvous tokens are planned for Phase 2). Missing, expired, or reused tokens are dropped silently without an ACK or oracle response.
 - **Safe Fork Resolution (`paused_membership_changed`):** Concurrent MLS commits over asynchronous circuits are ordered deterministically with a 60-second epoch-leader cooldown against reboot storms. If a losing-branch message encounters a membership change (`Add`/`Remove`) on the winning branch, Subrosa pauses auto-re-encryption and lets the user confirm or discard.
 - **Reciprocal Read Receipts (`Lesebestätigungen senden`):** When disabled under **Profil & Datenschutz**, outgoing `WireEnvelope::ReadReceipt` messages are suppressed and incoming read timestamps are neither saved nor displayed as blue checkmarks (while MLS frames continue decrypting to preserve secret-tree synchronization).
 - **Portable Backups without Ratchet Reuse:** `*.subrosa-backup` files are encrypted with Argon2id (`128 MiB`, `t=4`, `p=4`) + HKDF-SHA512 + AES-256-GCM. Active ephemeral MLS ratchet keys and outbound queues are **never** exported. Upon restore, fresh device/MLS keys are generated, `sequence_number` increments, and signed `WireEnvelope::Reconnect` envelopes silently re-key peers without breaking verification.
@@ -148,15 +148,15 @@ flowchart TB
 
 ## Cryptographic Stack
 
-Targeting **NSA CNSA 2.0+** and **BSI TR-02102-1 (2026-01)** hybrid guidance:
+Targeting **NSA CNSA 2.0** (algorithms) combined with **BSI TR-02102-1 (2026-01)** hybrid key exchange/signatures *(note: CNSA 2.0 itself does not mandate hybrid KEMs, whereas BSI recommends `ML-KEM-1024 + ECDH`)*:
 
 | Layer | Standard / Target | Implementation (`core/subrosa-core`) |
 | :--- | :--- | :--- |
-| **Outer Hybrid KEM** | NSA CNSA 2.0+ & BSI Hybrid | `ML-KEM-1024` (FIPS 203) + `X25519` (RFC 7748 with `was_contributory()` check) + `HKDF-SHA512` combiner binding keys, ciphertexts & version |
-| **Group Ratchet & PFS/PCS** | RFC 9420 MLS + PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906`) via OpenMLS + Libcrux |
+| **Outer Hybrid KEM** | CNSA 2.0 + BSI Hybrid | Static-per-device `ML-KEM-1024` (FIPS 203) + `X25519` (RFC 7748 with `was_contributory()` check) + `HKDF-SHA512`; provides metadata shielding & hybrid defense-in-depth (**no** standalone FS — FS/PCS live inside MLS) |
+| **Group Ratchet & PFS/PCS** | RFC 9420 MLS + Experimental PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906` — experimental IETF `draft-ietf-mls-pq-ciphersuites` codepoint, not yet finalized by IANA) via OpenMLS + Libcrux |
 | **Hybrid Root & Cert Signatures** | BSI Hybrid + FIPS 204 | Dual signature `Ed25519 + ML-DSA-87` required on `RootIdentityKey` & `DeviceCert` v2 (`2,624 B` pubkey) |
 | **Authenticated Encryption** | 256-bit AEAD | `AES-256-GCM` with CSPRNG 96-bit nonces, 128-bit tags, and full header AAD |
-| **Traffic Analysis Shaping** | Uniform Frame Sizing | Mandatory **4,096-byte (4 KB)** padding enforced down to SQLite `CHECK` constraints |
+| **Traffic Analysis Shaping** | Block-Aligned Sizing | **4,096-byte block alignment (`k × 4,096 B`)** enforced at SQLite `CHECK` level. Short texts typically fit in `8 KB` (`k=2`), while handshakes/commits take `12–20+ KB` (`k=3–5+`), so block count `k` remains a coarse frame-class signal |
 | **Database at Rest** | Encrypted Local Store | `SQLCipher` (`AES-256-CBC`, pinned `HMAC_SHA512` & `PBKDF2_HMAC_SHA512`, `secure_delete = ON`) |
 | **Password KDF** | Memory-Hard KDF | `Argon2id` (`64 MiB`, `t=3`, `p=4` local; `128 MiB`, `t=4`, `p=4` backup; 256-bit random salt) |
 | **Memory & Code Hygiene** | Zero-Leak Rust Policy | `unsafe_code = "deny"`, `unwrap/expect/panic = "deny"`, `ZeroizeOnDrop`, `SecretBox`, `ConstantTimeEq`, redacted `Debug` |
@@ -168,11 +168,11 @@ Targeting **NSA CNSA 2.0+** and **BSI TR-02102-1 (2026-01)** hybrid guidance:
 > [!IMPORTANT]
 > Transparency on current boundaries and non-goals:
 
-1. **Tor Circuit Layer:** All E2EE payloads, handshakes, and device certificates are post-quantum protected (`ML-KEM-1024` + `ML-DSA-87`), while the underlying Tor relay hops (`arti-client 0.49.0`) still rely on classical `Curve25519` / `Ed25519` (`ntor`).
-2. **Pre-1.0 Dependencies & Audits:** Uses `openmls 0.10.0-rc.1` until `0.10.0` final releases (14-day RC exit policy in [`docs/SECURITY.md`](docs/SECURITY.md)). Subrosa currently has **no** formal FIPS-140-3 validation or external third-party security audit. Three documented transitive advisories are tracked in [`.cargo/audit.toml`](.cargo/audit.toml).
+1. **Tor Circuit Layer & Pre-1.0 Onion Hosting:** All E2EE payloads, handshakes, and device certificates are post-quantum protected (`ML-KEM-1024` + `ML-DSA-87`), while the underlying Tor relay hops (`arti-client 0.49.0`) still rely on classical `Curve25519` / `Ed25519` (`ntor`). Although `vanguards` and `hs-pow-full` are enabled, Arti Onion Service hosting (`experimental-api`) is pre-1.0.
+2. **Pre-1.0 Dependencies, Experimental Drafts & Audits:** Uses `openmls 0.10.0-rc.1` and experimental IETF draft codepoint `0x0906` until `0.10.0` final and IANA registration stabilize (14-day RC exit policy in [`docs/SECURITY.md`](docs/SECURITY.md)). Subrosa currently has **no** formal FIPS-140-3 validation or external third-party security audit, and `acvp`/KAT vector harnesses + `cargo-fuzz` targets are not yet wired. Three documented transitive advisories are tracked in [`.cargo/audit.toml`](.cargo/audit.toml).
 3. **Phase 1 Desktop Keystore:** Local database encryption currently uses `Argon2id` + passphrase (optionally cached in macOS Keychain). It does **not** defend against GPU brute-force on weak passphrases, active malware/keyloggers, or RAM inspection while unlocked. Dual-factor hardware enclave wrapping (`Secure Enclave` / `StrongBox` / `TPM`) is scoped for Phase 2.
-4. **Mobile Background Constraints:** Because Subrosa refuses centralized APNs/FCM push servers, always-on background Onion reachability on iOS/Android is limited by OS socket suspension policies.
-5. **Single-Device Onion Backup Rule:** Restoring a `*.subrosa-backup` reuses `onion_identity_seed` for **single-device replacement**. Running the old and restored device online concurrently causes Tor HSDir collisions; multi-device pairing requires distinct per-device `.onion` identities (Phase 2).
+4. **Alpha Release Trust Model:** Because pre-built alpha binaries are ad-hoc signed without Apple Developer ID notarization, `xattr -cr` is a temporary alpha workaround. Furthermore, `SHA256SUMS.txt` hosted on the same release page only detects transfer corruption — independent artifact signing (`minisign` / GitHub Build Provenance Attestations) is planned alongside CI release builds.
+5. **Mobile & Backup Constraints:** Because Subrosa refuses centralized APNs/FCM push servers, always-on background Onion reachability on iOS/Android is limited by OS socket suspension policies. Restoring a `*.subrosa-backup` reuses `onion_identity_seed` for **single-device replacement** only (running both old and restored devices concurrently causes Tor HSDir collisions; multi-device requires per-device `.onion` identities in Phase 2).
 
 ---
 
