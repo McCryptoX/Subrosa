@@ -7,7 +7,7 @@ use tracing::warn;
 
 use crate::{
     crypto::{
-        PqTransportPublicKey, encode_wire, seal_pq_envelope, try_unpack_jit_outbound_payload,
+        PqTransportPublicKey, encode_wire, seal_pq_envelope, jit_envelope_bytes,
     },
     engine::WireEnvelope,
     error::Result,
@@ -206,20 +206,24 @@ pub(crate) fn prepare_payload(
     device: &ContactDeviceRecord,
     payload: &[u8],
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let Some(mut wire) =
-        try_unpack_jit_outbound_payload(payload).map_err(|_| "invalid_queue_payload")?
+    let Some(wire) =
+        jit_envelope_bytes(payload).map_err(|_| "invalid_queue_payload")?
     else {
         if payload.first() == Some(&2) {
             return Err("unsupported_queued_wire_version");
         }
         return Ok(payload.to_vec());
     };
-    if wire.first() == Some(&b'{') {
+    let converted;
+    let wire = if wire.first() == Some(&b'{') {
         // Earlier JIT entries stored JSON inside SQLCipher. Convert them at delivery.
         let legacy: WireEnvelope =
-            serde_json::from_slice(&wire).map_err(|_| "invalid_queue_payload")?;
-        wire = encode_wire(&legacy).map_err(|_| "invalid_queue_payload")?;
-    }
+            serde_json::from_slice(wire).map_err(|_| "invalid_queue_payload")?;
+        converted = encode_wire(&legacy).map_err(|_| "invalid_queue_payload")?;
+        converted.as_slice()
+    } else {
+        wire
+    };
     let recipient_pk = PqTransportPublicKey {
         mlkem1024_ek: device.transport_pubkey_mlkem1024.clone(),
         x25519_pk: device
@@ -228,7 +232,7 @@ pub(crate) fn prepare_payload(
             .try_into()
             .map_err(|_| "invalid_target_key")?,
     };
-    seal_pq_envelope(&recipient_pk, &wire).map_err(|_| "invalid_queue_payload")
+    seal_pq_envelope(&recipient_pk, wire).map_err(|_| "invalid_queue_payload")
 }
 
 /// Phase C of non-blocking queue flush: commits ACK, retry backoff, or permanent failure.

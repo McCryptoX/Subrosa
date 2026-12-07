@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:mime/mime.dart';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -33,7 +37,36 @@ class _HomeScreenState extends State<HomeScreen> {
   api.ConnectionTelemetryDto? _telemetry;
   List<api.ConversationDto> _conversations = <api.ConversationDto>[];
   List<api.MessageDto> _messages = <api.MessageDto>[];
+  List<api.FileTransferDto> _files = [];
+  bool _fileBusy = false;
   String? _selectedConversationId;
+  final List<String> _pageCursors = [];
+  bool _hasOlder = false;
+
+  void _switchChat(String? id) {
+    if (id == _selectedConversationId) return;
+    _appliedRefresh = ++_refreshRequest;
+    _selectedConversationId = id;
+    _messages = [];
+    _files = [];
+    _hasOlder = false;
+    _pageCursors.clear();
+  }
+
+  void _turnPage(bool older) {
+    setState(() {
+      _appliedRefresh = ++_refreshRequest;
+      if (older) {
+        _pageCursors.add(_messages.last.messageId);
+      } else {
+        _pageCursors.removeLast();
+      }
+      _messages = [];
+      _hasOlder = false;
+    });
+    _refreshAll();
+  }
+
   bool _sending = false;
   bool _syncing = false;
   bool _windowVisible = true;
@@ -154,9 +187,17 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final List<api.MessageDto> msgs = activeId != null
-          ? await api.listMessages(conversationId: activeId)
+          ? await api.listMessagePage(
+              conversationId: activeId,
+              before: activeId == _selectedConversationId
+                  ? _pageCursors.lastOrNull
+                  : null,
+            )
           : <api.MessageDto>[];
 
+      final files = activeId == null
+          ? <api.FileTransferDto>[]
+          : await api.listFiles(conversationId: activeId);
       if (!mounted || request <= _appliedRefresh) {
         return;
       }
@@ -166,8 +207,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _status = st;
         _telemetry = telemetry;
         _conversations = convs;
+        if (_selectedConversationId != activeId) _pageCursors.clear();
         _selectedConversationId = activeId;
-        _messages = msgs;
+        _hasOlder = msgs.length > 50;
+        _messages = msgs.take(50).toList();
+        _files = files;
       });
       await _pushMenuBarState();
     } catch (_) {
@@ -234,7 +278,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     setState(() {
-      _selectedConversationId = added.conversationId;
+      _switchChat(added.conversationId);
       _bannerMessage =
           'Chat mit ${added.contactName} gestartet. Vergleicht die Sicherheitsnummer '
           '(unter „Sicherheitsnummer“ im Chat) über einen zweiten Kanal, persönlich oder per Anruf, '
@@ -249,7 +293,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     setState(() {
-      _selectedConversationId = created.conversationId;
+      _switchChat(created.conversationId);
       _bannerMessage =
           'Gruppe „${created.title}“ mit ${created.memberCount} Mitgliedern erstellt.';
     });
@@ -348,6 +392,146 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _fileAction(Future<void> Function() action) async {
+    if (_fileBusy) return;
+    setState(() => _fileBusy = true);
+    try {
+      await action();
+      await _refreshAll();
+    } catch (error) {
+      if (mounted) setState(() => _bannerMessage = error.toString());
+    } finally {
+      if (mounted) setState(() => _fileBusy = false);
+    }
+  }
+
+  Future<void> _chooseFile(String chat) async {
+    final file = await openFile();
+    if (file != null && mounted) {
+      await api.offerFile(
+        conversationId: chat,
+        path: file.path,
+        mime: file.mimeType ?? lookupMimeType(file.name) ?? 'application/octet-stream',
+      );
+    }
+  }
+
+  Future<void> _saveFile(api.FileTransferDto file) async {
+    final target = await getSaveLocation(suggestedName: file.name);
+    if (target != null && mounted) {
+      await api.exportFile(id: file.id, path: target.path);
+    }
+  }
+
+  static String _formatBytes(BigInt bytes) {
+    final value = bytes.toDouble();
+    if (value < 1024) return '${bytes.toInt()} Byte';
+    if (value < 1024 * 1024) {
+      return '${(value / 1024).toStringAsFixed(1).replaceAll('.', ',')} KiB';
+    }
+    return '${(value / (1024 * 1024)).toStringAsFixed(1).replaceAll('.', ',')} MiB';
+  }
+
+  Future<void> _removeFile(api.FileTransferDto file) async {
+    final running = file.state == 'offered' || file.state == 'active';
+    if (!file.outgoing && file.state == 'complete') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Datei löschen?'),
+          content: Text(
+            '„${file.name}“ wird aus Subrosa entfernt. Bereits gespeicherte Kopien bleiben erhalten.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Löschen'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    await api.removeFile(id: file.id);
+    if (running && mounted) {
+      setState(() => _bannerMessage = 'Übertragung abgebrochen.');
+    }
+  }
+
+  Widget _fileRow(api.FileTransferDto file) {
+    final percent = file.size == BigInt.zero
+        ? 100
+        : (file.confirmed * BigInt.from(100) ~/ file.size).toInt();
+    final online = _status.networkState == 'online';
+    final status = switch (file.state) {
+      'preparing' => 'Wird vorbereitet · $percent %',
+      'offered' =>
+        file.outgoing ? 'Wartet auf Annahme' : 'Möchte dir eine Datei senden',
+      'active' =>
+        online
+            ? 'Wird übertragen · $percent %'
+            : 'Wartet auf Gegenseite · $percent %',
+      'complete' => file.outgoing ? 'Zugestellt' : 'Vollständig empfangen',
+      'declined' => 'Abgelehnt',
+      'canceled' => 'Abgebrochen',
+      _ => 'Unbekannter Zustand',
+    };
+    final running = const {
+      'preparing',
+      'offered',
+      'active',
+    }.contains(file.state);
+    final buttons = <Widget>[
+      if (!file.outgoing && file.state == 'offered') ...[
+        IconButton(
+          tooltip: 'Datei annehmen',
+          icon: const Icon(Icons.check),
+          onPressed: _fileBusy
+              ? null
+              : () => _fileAction(
+                  () => api.answerFile(id: file.id, accept: true),
+                ),
+        ),
+        IconButton(
+          tooltip: 'Datei ablehnen',
+          icon: const Icon(Icons.close),
+          onPressed: _fileBusy
+              ? null
+              : () => _fileAction(
+                  () => api.answerFile(id: file.id, accept: false),
+                ),
+        ),
+      ],
+      if (!file.outgoing && file.state == 'complete')
+        IconButton(
+          tooltip: 'Speichern unter …',
+          icon: const Icon(Icons.save_alt),
+          onPressed: _fileBusy
+              ? null
+              : () => _fileAction(() => _saveFile(file)),
+        ),
+      if (file.state != 'preparing' &&
+          !(!file.outgoing && file.state == 'offered'))
+        IconButton(
+          tooltip: running ? 'Übertragung abbrechen' : 'Aus der Liste löschen',
+          icon: Icon(running ? Icons.cancel_outlined : Icons.delete_outline),
+          onPressed: _fileBusy
+              ? null
+              : () => _fileAction(() => _removeFile(file)),
+        ),
+    ];
+    return ListTile(
+      leading: const Icon(Icons.insert_drive_file_outlined),
+      title: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text('${_formatBytes(file.size)} · $status'),
+      trailing: buttons.isEmpty ? null : Wrap(children: buttons),
+    );
+  }
+
   Future<void> _sendMessage() async {
     final String? convId = _selectedConversationId;
     final String text = _composerCtrl.text.trim();
@@ -359,10 +543,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await api.sendTextMessage(conversationId: convId, bodyText: text);
       _composerCtrl.clear();
+      _pageCursors.clear();
+      _appliedRefresh = ++_refreshRequest;
       await _refreshAll();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_msgScrollCtrl.hasClients) {
-          _msgScrollCtrl.jumpTo(_msgScrollCtrl.position.maxScrollExtent);
+          _msgScrollCtrl.jumpTo(0);
         }
       });
     } catch (e) {
@@ -482,8 +668,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   selected: selected,
                                   onTap: () {
                                     setState(() {
-                                      _selectedConversationId =
-                                          conv.conversationId;
+                                      _switchChat(conv.conversationId);
                                     });
                                     _refreshAll();
                                   },
@@ -792,7 +977,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   }
                   if (outcome == 'deleted') {
                     setState(() {
-                      _selectedConversationId = null;
+                      _switchChat(null);
                       _bannerMessage =
                           'Chat und zugehörige Daten wurden lokal gelöscht.';
                     });
@@ -864,6 +1049,31 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
+        if (_files.isNotEmpty && conversation.uiKind == 'direct')
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 160),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: _files.length,
+              itemBuilder: (_, index) => _fileRow(_files[index]),
+            ),
+          ),
+        if (_hasOlder || _pageCursors.isNotEmpty)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TextButton(
+                onPressed: _hasOlder ? () => _turnPage(true) : null,
+                child: const Text('Ältere Nachrichten'),
+              ),
+              TextButton(
+                onPressed: _pageCursors.isNotEmpty
+                    ? () => _turnPage(false)
+                    : null,
+                child: const Text('Neuere Nachrichten'),
+              ),
+            ],
+          ),
         Expanded(
           child: _messages.isEmpty
               ? Center(
@@ -874,6 +1084,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 )
               : ListView.builder(
                   controller: _msgScrollCtrl,
+                  reverse: true,
                   padding: const EdgeInsets.all(18),
                   itemCount: _messages.length,
                   itemBuilder: (BuildContext ctx, int idx) {
@@ -897,6 +1108,18 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           child: Row(
             children: <Widget>[
+              if ((Platform.isMacOS || Platform.isWindows) &&
+                  conversation.uiKind == 'direct' &&
+                  conversation.state == 'active')
+                IconButton(
+                  tooltip: 'Datei senden (bis 100 MiB)',
+                  icon: const Icon(Icons.attach_file),
+                  onPressed: _fileBusy
+                      ? null
+                      : () => _fileAction(
+                          () => _chooseFile(conversation.conversationId),
+                        ),
+                ),
               Expanded(
                 child: TextField(
                   controller: _composerCtrl,
@@ -906,7 +1129,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _sendMessage(),
                   decoration: const InputDecoration(
-                    hintText: 'Reine Textnachricht schreiben…',
+                    hintText: 'Nachricht schreiben…',
                     border: OutlineInputBorder(),
                     isDense: true,
                   ),

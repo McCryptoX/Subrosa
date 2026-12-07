@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <strong>Serverloser Post-Quanten-Messenger für reine Textnachrichten, direkt von Gerät zu Gerät über eingebettete Tor-v3-Onion-Services – mit Rust-Kern und schlanker Flutter-Oberfläche.</strong>
+  <strong>Serverloser Post-Quanten-Messenger für Textnachrichten und Dateien, direkt von Gerät zu Gerät über eingebettete Tor-v3-Onion-Services – mit Rust-Kern und schlanker Flutter-Oberfläche.</strong>
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@
 | **Keine zentrale Infrastruktur** | Keine Relay-Server, keine Verzeichnisse, keine Cloud-Backups und keine Push-Dienste (APNs/FCM). Geräte verbinden sich direkt über eingebettete [Arti](https://gitlab.torproject.org/tpo/core/arti)-Onion-Services (Tor v3). |
 | **Keine Registrierungsdaten** | Keine Telefonnummer, keine E-Mail-Adresse, kein globaler Benutzername und kein Zugriff aufs Adressbuch. Konten entstehen vollständig lokal und offline. |
 | **Doppelter Post-Quanten-Schutz** | Innen verschlüsselt MLS nach RFC 9420 Inhalte und Absenderdaten. Außen liegt eine rotierbare Hülle aus `ML-KEM-1024 + X25519` und `AES-256-GCM`, aufgefüllt auf 40-KiB-Blöcke mit zufälligem Zuschlag. |
-| **Nur Text** | Ausschließlich Textnachrichten sowie verschlüsselte Steuer- und Quittungsnachrichten. Keine Bilder, Dateien, Codecs, Link-Vorschauen oder WebViews. |
+| **Dateien im Direktchat** | Auf macOS und Windows bis 100 MiB je Datei, nur zwischen zwei Personen. Der Empfänger nimmt das Angebot an. Unterbrochene Übertragungen setzen beim nächsten fehlenden Teil fort. Keine Vorschau und kein automatisches Öffnen. |
 | **Harte Grenze zwischen Kern und Oberfläche** | Kryptographie, MLS, SQLCipher-Speicher und Netzwerk liegen vollständig in [`core/subrosa-core`](core/subrosa-core). [`app/`](app/) enthält keinerlei Sicherheits- oder Protokolllogik. |
 
 > [!IMPORTANT]
@@ -98,11 +98,12 @@ Starte das Installationsprogramm und öffne danach **Subrosa** im Startmenü. De
 | **macOS-Integration** | Automatisches Entsperren über den Schlüsselbund, Menüleisten-Symbol mit Ungelesen-Zähler und per CI geprüfte neutrale Benennung in Oberfläche und App-Paket. |
 
 <details>
-<summary><strong>Details: Einladungen, MLS ohne Server, Lesebestätigungen und Backups</strong></summary>
+<summary><strong>Details: Einladungen, MLS ohne Server, Lesebestätigungen, Dateien und Backups</strong></summary>
 
 - **Einmal-Einladungen (`subrosa://inv2/...`, 189 Zeichen) und Spam-Schutz:** Subrosa trennt den langlebigen Chat-Endpunkt von einem rotierbaren Einladungs-Dienst (`invite-hs-<generation>`). Vollständige Post-Quanten-`KeyPackage`s und doppelt signierte Zertifikate (rund 15–22 KB) passen nicht in einen QR-Code. Deshalb enthält die Einladung nur ein festes 130-Byte-Token: die Einladungsadresse, ein 256-Bit-Geheimnis, einen 256-Bit-Fingerabdruck (`SHA-512/256`) des Root-Schlüssels und das Ablaufdatum (24 Stunden). Beim Einlösen holt die Gegenseite `KeyPackage` und Zertifikat in einer einmaligen `ML-KEM-1024 + X25519`-Hülle ab und prüft Fingerabdruck, beide Signaturen und die Bindung des `KeyPackage` an das Zertifikat. Ungültige, abgelaufene oder verbrauchte Einladungen werden ohne Antwort verworfen; Angreifer erfahren nichts über ihren Zustand.
 - **Netzunterbrechungen (`paused_membership_changed`):** MLS nimmt umsortierte Nachrichten innerhalb eines festen Fensters an und wiederholt Nachrichten, die vor einem verspäteten Commit eintreffen. Tests vergleichen nach Netztrennungen die Epoch-Authenticators. Ändern sich die Mitglieder, warten ungesendete Nachrichten, bis du sie freigibst oder verwirfst. Deterministische Entscheidungsregeln für konkurrierende Commits (Tie-Breaker, Leader-Wahl, „Remove gewinnt“) sind in `mls.rs` umgesetzt und in der Chaos-Testsuite geprüft, aber noch nicht in die Live-Verarbeitung eingebunden. Eine automatische Wiedervereinigung abgespaltener Gruppenstände ist geplant.
 - **Gegenseitige Lesebestätigungen:** Ist **Lesebestätigungen senden** unter **Profil & Datenschutz** ausgeschaltet, verschickt Subrosa keine `WireEnvelope::ReadReceipt` und speichert oder zeigt auch keine Lesezeitpunkte anderer an. MLS-Nachrichten werden weiterhin entschlüsselt, damit die Schlüsselableitung synchron bleibt.
+- **Dateien im Direktchat:** Über die Büroklammer eine Datei wählen. Subrosa verschlüsselt sie in Teilen zu je 24 KiB und bietet sie an. Erst nach der Annahme fließen Daten, bis zu 16 Teile gleichzeitig. Beide Seiten müssen dafür online sein. Nach einem Neustart oder Verbindungsabbruch läuft die Übertragung beim nächsten fehlenden Teil weiter. Beide Seiten können jederzeit abbrechen; dann werden die gespeicherten Teile gelöscht. „Speichern unter …“ prüft die ganze Datei und schreibt sie erst danach im Klartext an den gewählten Ort. Beide Geräte brauchen eine Version mit Dateiprotokoll v2. Das Profilbackup enthält keine übertragenen Dateien.
 - **Backups ohne Wiederverwendung von Ratchet-Schlüsseln:** `*.subrosa-backup`-Dateien sind mit Argon2id (`128 MiB`, `t=4`, `p=4`), HKDF-SHA512 und AES-256-GCM verschlüsselt. Aktive MLS-Schlüssel und ausgehende Warteschlangen werden **nie** exportiert. Nach der Wiederherstellung erzeugt Subrosa neue Geräte- und MLS-Schlüssel sowie eine höhere Zertifikatsnummer und meldet sich per signiertem `WireEnvelope::Reconnect` bei den Kontakten. In jedem Chat nimmt genau ein verbleibendes Mitglied (das mit der kleinsten Geräte-ID) das neue Gerät auf und verteilt den Commit an alle anderen, damit sich Gruppen nicht aufspalten.
 
 </details>
@@ -183,6 +184,7 @@ Ziel sind die Algorithmen nach **NSA CNSA 2.0**, kombiniert mit hybridem Schlüs
 4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer wird von der CI gebaut, ist aber ebenfalls nicht signiert. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
 5. **Sichtbare Felder der äußeren Hülle:** Wer den Transportschlüssel des Empfängers besitzt (der Empfänger selbst oder jemand mit Zugriff auf dessen Gerät), sieht die Routing-Felder der äußeren Hülle: Konto- und Geräte-ID des Absenders, Chat-ID, Nachrichten-ID und MLS-Epoche. Inhalte, Anzeigenamen und Zeitstempel bleiben in MLS.
 6. **Mobilgeräte und Backups:** Ohne zentrale Push-Server (APNs/FCM) ist ständige Erreichbarkeit im Hintergrund unter iOS und Android durch die Energiesparregeln der Systeme begrenzt. Eine Wiederherstellung aus `*.subrosa-backup` übernimmt den `onion_identity_seed` und ist nur zum **Ersetzen eines Geräts** gedacht. Laufen altes und wiederhergestelltes Gerät gleichzeitig, kollidieren ihre Onion-Adressen; mehrere Geräte pro Konto brauchen eigene Adressen und sind für Phase 2 geplant.
+7. **Dateien:** Inhalt, Name und Typ einer Datei sind Ende-zu-Ende-verschlüsselt, und jeder Frame hat dieselbe Größenklasse wie eine Textnachricht. Wer den Netzverkehr beobachtet, sieht aber, dass über längere Zeit viele Frames fließen, und kann daraus grob auf die Dateigröße schließen. Subrosa öffnet und analysiert empfangene Dateien nicht. Nach „Speichern unter …“ liegt die Datei unverschlüsselt auf dem Datenträger; Dateien von Kontakten können beim Öffnen in anderen Programmen gefährlich sein.
 
 ---
 
@@ -200,7 +202,7 @@ Subrosa/
 │   └── build-windows.yml                   # Windows-x64-Installer
 ├── flutter_rust_bridge.yaml                # Konfiguration der FFI-Codegenerierung
 ├── core/subrosa-core/                      # Kryptographie, MLS, Tor-Transport, Warteschlange, SQLCipher
-│   ├── migrations/0001..0006               # SQLCipher-Schema (Zertifikate, Einladungen, Quittungen, MLS-Schlüssel)
+│   ├── migrations/0001..0008               # SQLCipher-Schema (Zertifikate, Einladungen, Quittungen, MLS-Schlüssel, Dateien)
 │   ├── tests/
 │   │   ├── mls_chaos.rs                    # Deterministische MLS-Chaos-, 200-Seed- und Split-Brain-Tests
 │   │   └── tor_e2e.rs                      # Live-Tests über das Tor-Netz (standardmäßig ausgeklammert)
@@ -229,7 +231,7 @@ Subrosa/
 ### Prüfungen
 
 ```zsh
-# Rust-Lints, Tests (57 Unit- und 5 MLS-Chaos-Tests) und Prüfung auf Sicherheitshinweise
+# Rust-Lints, Tests (65 Unit- und 5 MLS-Chaos-Tests) und Prüfung auf Sicherheitshinweise
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit

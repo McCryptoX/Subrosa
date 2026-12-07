@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `flush_unlocked`, `flush_with_transport`, `list_conversation_dtos`, `list_message_dtos`, `network_config_from_dto`, `offline`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Initializes `flutter_rust_bridge` runtime utilities once at process startup.
 void initBridgeRuntime() => RustLib.instance.api.crateApiInitBridgeRuntime();
@@ -280,12 +280,72 @@ Future<void> resolvePausedMessage({
 Future<List<ConversationDto>> listConversations() =>
     RustLib.instance.api.crateApiListConversations();
 
+/// Listet die Übertragungen eines Chats.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+Future<List<FileTransferDto>> listFiles({required String conversationId}) =>
+    RustLib.instance.api.crateApiListFiles(conversationId: conversationId);
+
+/// Erstellt einen verschlüsselten Schnappschuss der ausgewählten Datei und bietet ihn an.
+///
+/// Lesen und Verschlüsseln laufen etappenweise außerhalb der Profilsperre, damit
+/// Nachrichten währenddessen weiterlaufen.
+///
+/// # Errors
+/// Die Datei muss lesbar sein und das Größenlimit einhalten.
+Future<void> offerFile({
+  required String conversationId,
+  required String path,
+  required String mime,
+}) => RustLib.instance.api.crateApiOfferFile(
+  conversationId: conversationId,
+  path: path,
+  mime: mime,
+);
+
+/// Nimmt ein Angebot an oder lehnt es ab.
+///
+/// # Errors
+/// Das Angebot muss noch offen sein.
+Future<void> answerFile({required String id, required bool accept}) =>
+    RustLib.instance.api.crateApiAnswerFile(id: id, accept: accept);
+
+/// Bricht eine Übertragung ab bzw. entfernt sie samt gespeicherter Daten.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+Future<void> removeFile({required String id}) =>
+    RustLib.instance.api.crateApiRemoveFile(id: id);
+
+/// Exportiert die geprüfte Datei an den vom Nutzer gewählten Zielpfad.
+///
+/// Die Teile werden etappenweise gelesen. Erst wenn die Prüfsumme der ganzen Datei
+/// stimmt, ersetzt die temporäre Datei das Ziel.
+///
+/// # Errors
+/// Die Übertragung muss vollständig sein und das Ziel beschreibbar.
+Future<void> exportFile({required String id, required String path}) =>
+    RustLib.instance.api.crateApiExportFile(id: id, path: path);
+
 /// Lists all messages inside a conversation in chronological order.
 ///
 /// # Errors
 /// Returns an error if the profile is locked or storage fails.
 Future<List<MessageDto>> listMessages({required String conversationId}) =>
     RustLib.instance.api.crateApiListMessages(conversationId: conversationId);
+
+/// Liest eine Seite im Chat, mit der jüngsten Nachricht zuerst.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+Future<List<MessageDto>> listMessagePage({
+  required String conversationId,
+  String? before,
+}) => RustLib.instance.api.crateApiListMessagePage(
+  conversationId: conversationId,
+  before: before,
+);
 
 /// Encrypts a pure-text message with MLS + PQ-hybrid outer envelope, queues it locally,
 /// and initiates background delivery if online.
@@ -501,7 +561,7 @@ class ContactAddedDto {
   /// Imported contact display name.
   final String contactName;
 
-  /// Symmetric 8-digit out-of-band verification code.
+  /// Symmetric 30-digit out-of-band safety number.
   final String safetyCode;
 
   const ContactAddedDto({
@@ -547,7 +607,7 @@ class ConversationDto {
   /// Number of distinct active accounts participating in this conversation (including self).
   final int memberCount;
 
-  /// Out-of-band 8-digit safety verification code if a peer account is present.
+  /// Out-of-band 30-digit safety number if a peer account is present.
   final String? safetyCode;
 
   /// Out-of-band 4-emoji fingerprint derived from pinned root keys.
@@ -623,6 +683,50 @@ class CreatedInvitationDto {
           expiresAt == other.expiresAt;
 }
 
+/// Status eines Dateitransfers ohne Schlüssel oder lokale Pfade.
+class FileTransferDto {
+  final String id;
+  final String name;
+  final String mime;
+  final BigInt size;
+  final bool outgoing;
+  final String state;
+  final BigInt confirmed;
+
+  const FileTransferDto({
+    required this.id,
+    required this.name,
+    required this.mime,
+    required this.size,
+    required this.outgoing,
+    required this.state,
+    required this.confirmed,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      mime.hashCode ^
+      size.hashCode ^
+      outgoing.hashCode ^
+      state.hashCode ^
+      confirmed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FileTransferDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          mime == other.mime &&
+          size == other.size &&
+          outgoing == other.outgoing &&
+          state == other.state &&
+          confirmed == other.confirmed;
+}
+
 /// Result returned when creating a 3+ person serverless group chat.
 class GroupCreatedDto {
   /// Created conversation ID.
@@ -668,7 +772,7 @@ class GroupMemberDto {
   /// Verification state (`verified`, `unverified`, `blocked`).
   final String trustState;
 
-  /// Symmetric 8-digit verification code with this peer (`None` for self).
+  /// Symmetric 30-digit safety number with this peer (`None` for self).
   final String? safetyCode;
 
   /// Symmetric 4-emoji verification fingerprint with this peer (`None` for self).

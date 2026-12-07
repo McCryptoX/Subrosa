@@ -74,7 +74,7 @@ subtle = "2.6.1"
 rand = "0.10.4"
 
 # Encrypted Local Storage (SQLCipher — exact intersection 0.41.0 of tor-dirmgr >=0.36,<0.43 and openmls_sqlite_storage 0.4.0-rc.1 ^0.41; pulls patched libsqlite3-sys 0.39.0 fixing RUSTSEC-2026-0459)
-rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl", "fallible_uint"] }
 
 # FFI Bridge to Flutter
 flutter_rust_bridge = "=2.13.0"
@@ -94,7 +94,8 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 rmp-serde = "1.3.1"
 zxcvbn = { version = "3.1.2", default-features = false }
 
-[dev-dependencies]
+serde_bytes = "0.11"
+fs2 = "0.4"
 tempfile = "3"
 
 [features]

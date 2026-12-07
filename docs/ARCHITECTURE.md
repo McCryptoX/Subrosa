@@ -87,7 +87,7 @@ Subrosa/
 
 ---
 
-## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0006`)
+## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0008`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
    - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
@@ -103,6 +103,9 @@ Subrosa/
    - Digest eingehender Frames gegen doppelte Zustellung und `revoked_at` für zurückgezogene Einladungen.
 5. **`0006_device_mls_signature_key.sql` (DeviceCert v3):**
    - Speichert den öffentlichen Teil des stabilen MLS-Signaturschlüssels pro Gerät. `DeviceCert` v3 verweist per Hash darauf; jedes MLS-Leaf muss dazu passen.
+6. **`0007_file_transfers.sql` / `0008_file_transfers_v2.sql` (Dateien im Direktchat):**
+   - `file_transfers` (Zustand, Fortschritt, Dateischlüssel), `file_parts` (verschlüsselte Teile zu 24 KiB), `file_frame_receipts` (Erkennung wiederholter Frames) und `file_queue` (Zuordnung eingereihter Frames für den Abbruch).
+   - `0008` ersetzt die Tabellen aus `0007` (Protokoll v1 aus einer Testversion) durch Protokoll v2 mit Fenster und Abbruch. Logik in `engine/file_transfer.rs`, etappenweise Vorbereitung und Export in `api.rs`. Details in [`SECURITY.md`](SECURITY.md#dateitransfer-im-direktchat).
 
 ---
 

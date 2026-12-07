@@ -225,6 +225,10 @@ pub fn pad_to_randomized_bucket(payload: &[u8]) -> Result<Vec<u8>> {
 /// # Errors
 /// Returns [`SubrosaError::Padding`] if `padded` is empty, not 4-KB aligned, or malformed.
 pub fn unpad_from_block_size(padded: &[u8]) -> Result<Vec<u8>> {
+    Ok(unpadded_slice(padded)?.to_vec())
+}
+
+fn unpadded_slice(padded: &[u8]) -> Result<&[u8]> {
     if padded.is_empty() || !padded.len().is_multiple_of(FRAME_BLOCK_SIZE) {
         return Err(SubrosaError::Padding(
             "payload is not aligned to 4096-byte blocks",
@@ -241,7 +245,7 @@ pub fn unpad_from_block_size(padded: &[u8]) -> Result<Vec<u8>> {
     if end > padded.len() {
         return Err(SubrosaError::Padding("declared length exceeds block size"));
     }
-    Ok(padded[4..end].to_vec())
+    Ok(&padded[4..end])
 }
 
 /// Public transport key bundle for ML-KEM-1024 + X25519 hybrid encapsulation.
@@ -630,14 +634,22 @@ pub fn pack_jit_outbound_payload(envelope_json: &[u8]) -> Result<Vec<u8>> {
 /// # Errors
 /// Returns [`SubrosaError::Padding`] if block alignment or length prefix is malformed.
 pub fn try_unpack_jit_outbound_payload(stored: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(jit_envelope_bytes(stored)?.map(<[u8]>::to_vec))
+}
+
+/// Borrows the queued envelope directly out of its padded database record.
+///
+/// # Errors
+/// Returns an error for a malformed tagged record.
+pub fn jit_envelope_bytes(stored: &[u8]) -> Result<Option<&[u8]>> {
     if stored.len() < 8 || stored[4..8] != JIT_UNSEALED_MAGIC {
         return Ok(None);
     }
-    let unpadded = unpad_from_block_size(stored)?;
+    let unpadded = unpadded_slice(stored)?;
     if !unpadded.starts_with(&JIT_UNSEALED_MAGIC) {
         return Ok(None);
     }
-    Ok(Some(unpadded[JIT_UNSEALED_MAGIC.len()..].to_vec()))
+    Ok(Some(&unpadded[JIT_UNSEALED_MAGIC.len()..]))
 }
 
 /// Number of five-digit groups in a safety number.

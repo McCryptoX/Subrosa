@@ -55,6 +55,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CreatedInvitationDto dco_decode_created_invitation_dto(dynamic raw);
 
   @protected
+  FileTransferDto dco_decode_file_transfer_dto(dynamic raw);
+
+  @protected
   GroupCreatedDto dco_decode_group_created_dto(dynamic raw);
 
   @protected
@@ -74,6 +77,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<ConversationDto> dco_decode_list_conversation_dto(dynamic raw);
+
+  @protected
+  List<FileTransferDto> dco_decode_list_file_transfer_dto(dynamic raw);
 
   @protected
   List<GroupMemberDto> dco_decode_list_group_member_dto(dynamic raw);
@@ -168,6 +174,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FileTransferDto sse_decode_file_transfer_dto(SseDeserializer deserializer);
+
+  @protected
   GroupCreatedDto sse_decode_group_created_dto(SseDeserializer deserializer);
 
   @protected
@@ -191,6 +200,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<ConversationDto> sse_decode_list_conversation_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FileTransferDto> sse_decode_list_file_transfer_dto(
     SseDeserializer deserializer,
   );
 
@@ -309,6 +323,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_file_transfer_dto(
+    FileTransferDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_group_created_dto(
     GroupCreatedDto self,
     SseSerializer serializer,
@@ -341,6 +361,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_conversation_dto(
     List<ConversationDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_file_transfer_dto(
+    List<FileTransferDto> self,
     SseSerializer serializer,
   );
 

@@ -2,6 +2,8 @@
 //! (`RootIdentityKey` + `DeviceCert`), single-use Zero-Metadata invites, encrypted backups
 //! + silent re-sync, MLS (`X-Wing`), PQ-hybrid envelopes, offline queue, and Arti transport.
 
+pub(crate) mod file_transfer;
+
 use std::collections::{BTreeSet, HashMap};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -166,6 +168,12 @@ pub enum WireEnvelope {
         #[serde(with = "crate::crypto::wire_bytes")]
         mls_ciphertext_b64: String,
     },
+    /// MLS-authenticated direct-chat file protocol, version 1.
+    FileV1 {
+        conversation_id: String,
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
     /// Authenticated live rotation of the sender's outer `ML-KEM-1024 + X25519` transport keys.
     TransportKeyUpdate {
         /// Protocol version (`1`).
@@ -206,6 +214,7 @@ pub enum WireEnvelope {
 /// Result of processing an inbound wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAction {
+    FileTransferUpdated,
     /// Joined a conversation group from a Welcome message.
     JoinedConversation(String),
     /// Re-joined an existing conversation after silent backup restore.
@@ -2745,7 +2754,7 @@ impl SubrosaEngine {
     pub fn process_incoming_wire_frame(&self, frame: &[u8]) -> Result<InboundAction> {
         let mut plaintext_wire = self.open_outer_envelope(frame)?;
         let envelope = decode_wire(&plaintext_wire);
-        let digest = matches!(&envelope, Ok(WireEnvelope::ApplicationText { .. }))
+        let digest = matches!(&envelope, Ok(WireEnvelope::ApplicationText { .. } | WireEnvelope::FileV1 { .. }))
             .then(|| Sha512_256::digest(&plaintext_wire));
         plaintext_wire.zeroize();
         let envelope: WireEnvelope = envelope?;
@@ -2754,6 +2763,13 @@ impl SubrosaEngine {
         let now = current_unix_ts();
 
         match envelope {
+            WireEnvelope::FileV1 { conversation_id, ciphertext } => {
+                if !matches!(frame.len(), 40960 | 45056 | 49152) {
+                    return Err(SubrosaError::Padding("invalid file frame size"));
+                }
+                self.receive_file_frame(&conversation_id, &ciphertext, &digest.ok_or(SubrosaError::Serialization("missing digest"))?)?;
+                Ok(InboundAction::FileTransferUpdated)
+            }
             WireEnvelope::InviteAccept { .. } => Err(SubrosaError::Transport(
                 "invite accept rejected on main chat listener".into(),
             )),
@@ -4071,6 +4087,153 @@ mod tests {
     use super::*;
     use crate::identity::COMPACT_INVITE_PREFIX;
     use crate::keystore::{Argon2Params, Argon2idMasterPasswordProvider};
+
+    /// Liefert alle fälligen Frames von `source` an `target`, optional in umgekehrter Reihenfolge.
+    fn deliver_files(
+        source: &SubrosaEngine,
+        target: &SubrosaEngine,
+        reverse: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut batch =
+            crate::queue::prepare_due_outbound_batch(source.storage(), current_unix_ts(), 64)?;
+        if reverse {
+            batch.reverse();
+        }
+        let mut frames = Vec::new();
+        for item in batch {
+            assert!(matches!(item.padded_payload.len(), 40960 | 45056 | 49152));
+            assert_eq!(
+                target.process_incoming_wire_frame(&item.padded_payload)?,
+                InboundAction::FileTransferUpdated
+            );
+            source.storage().purge_acked_outbound(&item.queue_id)?;
+            frames.push(item.padded_payload);
+        }
+        Ok(frames)
+    }
+
+    fn stored_parts(engine: &SubrosaEngine) -> Result<i64> {
+        Ok(engine
+            .storage()
+            .connection()
+            .query_row("SELECT count(*) FROM file_parts", [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn file_transfer_uses_a_window_survives_reordering_and_restart() -> Result<()> {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let (mut alice, _) = init_test_engine(a.path(), "A", 'a')?;
+        let (mut bob, ep) = init_test_engine(b.path(), "B", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep)?;
+        let input = a.path().join("Test.bin");
+        let bytes: Vec<u8> = (0..20 * 24 * 1024 + 97u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        std::fs::write(&input, &bytes)?;
+        let id = alice.offer_file(&chat, &input, "application/octet-stream")?;
+        std::fs::remove_file(input)?;
+        assert_eq!(deliver_files(&alice, &bob, false)?.len(), 1);
+        assert!(bob.export_file(id).is_err());
+        bob.answer_file(id, true)?;
+        assert_eq!(deliver_files(&bob, &alice, false)?.len(), 1);
+
+        // Das erste Fenster umfasst 16 Teile und kommt in umgekehrter Reihenfolge an.
+        let window = deliver_files(&alice, &bob, true)?;
+        assert_eq!(window.len(), 16);
+        assert_eq!(bob.files_in_chat(&chat)?[0].confirmed, 16 * 24 * 1024);
+
+        // Neustart des Empfängers und erneut zugestellter Frame ändern nichts.
+        drop(bob);
+        let (bob, _) = init_test_engine(b.path(), "B", 'b')?;
+        bob.process_incoming_wire_frame(&window[3])?;
+        assert_eq!(bob.files_in_chat(&chat)?[0].confirmed, 16 * 24 * 1024);
+
+        assert_eq!(deliver_files(&bob, &alice, false)?.len(), 1);
+        assert_eq!(deliver_files(&alice, &bob, false)?.len(), 5);
+        assert_eq!(bob.files_in_chat(&chat)?[0].state, "complete");
+        assert_eq!(deliver_files(&bob, &alice, false)?.len(), 1);
+        assert_eq!(alice.files_in_chat(&chat)?[0].state, "complete");
+        assert_eq!(stored_parts(&alice)?, 0);
+        assert_eq!(bob.export_file(id)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn file_offer_enforces_limit_and_decline_before_payload() -> Result<()> {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let (mut alice, _) = init_test_engine(a.path(), "A", 'a')?;
+        let (mut bob, ep) = init_test_engine(b.path(), "B", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep)?;
+        let path = a.path().join("Limit.bin");
+        let file = std::fs::File::create(&path)?;
+        let limit = 100 * 1024 * 1024;
+        file.set_len(limit + 1)?;
+        assert!(alice.offer_file(&chat, &path, "application/octet-stream").is_err());
+        assert_eq!(alice.files_in_chat(&chat)?.len(), 0);
+        file.set_len(limit)?;
+        drop(file);
+        let id = alice.offer_file(&chat, &path, "application/octet-stream")?;
+        assert_eq!(deliver_files(&alice, &bob, false)?.len(), 1);
+        let offered = &bob.files_in_chat(&chat)?[0];
+        assert_eq!(offered.size, limit);
+        assert_eq!(offered.confirmed, 0);
+        bob.answer_file(id, false)?;
+        assert_eq!(deliver_files(&bob, &alice, false)?.len(), 1);
+        assert_eq!(alice.files_in_chat(&chat)?[0].state, "declined");
+        assert_eq!(stored_parts(&alice)?, 0);
+        assert!(bob.export_file(id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_and_removed_transfers_drop_their_data_and_ignore_late_parts() -> Result<()> {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let (mut alice, _) = init_test_engine(a.path(), "A", 'a')?;
+        let (mut bob, ep) = init_test_engine(b.path(), "B", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep)?;
+        let input = a.path().join("Abbruch.bin");
+        std::fs::write(&input, vec![7u8; 40 * 24 * 1024])?;
+        let id = alice.offer_file(&chat, &input, "application/octet-stream")?;
+        deliver_files(&alice, &bob, false)?;
+        bob.answer_file(id, true)?;
+        deliver_files(&bob, &alice, false)?;
+
+        // Das erste Fenster ist unterwegs, drei Teile kommen an.
+        let window =
+            crate::queue::prepare_due_outbound_batch(alice.storage(), current_unix_ts(), 64)?;
+        assert_eq!(window.len(), 16);
+        for item in &window[..3] {
+            bob.process_incoming_wire_frame(&item.padded_payload)?;
+            alice.storage().purge_acked_outbound(&item.queue_id)?;
+        }
+        assert_eq!(stored_parts(&bob)?, 3);
+
+        // Alice bricht ab. Nur die Abbruch-Nachricht wird neu eingereiht.
+        alice.remove_file(id)?;
+        assert_eq!(alice.files_in_chat(&chat)?.len(), 0);
+        assert_eq!(stored_parts(&alice)?, 0);
+        assert_eq!(deliver_files(&alice, &bob, false)?.len(), 1);
+        assert_eq!(bob.files_in_chat(&chat)?[0].state, "canceled");
+        assert_eq!(stored_parts(&bob)?, 0);
+
+        // Ein verspäteter Teil wird angenommen, aber nicht gespeichert.
+        assert_eq!(
+            bob.process_incoming_wire_frame(&window[3].padded_payload)?,
+            InboundAction::FileTransferUpdated
+        );
+        assert_eq!(stored_parts(&bob)?, 0);
+
+        bob.remove_file(id)?;
+        assert_eq!(bob.files_in_chat(&chat)?.len(), 0);
+        assert_eq!(
+            crate::queue::prepare_due_outbound_batch(bob.storage(), current_unix_ts(), 64)?.len(),
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn lost_ack_is_recovered_by_resealing_the_original_queued_text() -> Result<()> {

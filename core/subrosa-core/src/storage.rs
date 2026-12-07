@@ -473,6 +473,30 @@ impl Storage {
     }
 }
 
+const MESSAGE_COLUMNS: &str = "SELECT message_id, conversation_id, sender_account_id, sender_device_id,
+    mls_epoch, mls_generation, lamport_clock, body_text, delivery_status, created_at, received_at, delivered_at, read_at FROM messages";
+
+fn message_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+    let ep: i64 = r.get(4)?;
+    let generation: i64 = r.get(5)?;
+    let lc: i64 = r.get(6)?;
+    Ok(MessageRecord {
+        message_id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        sender_account_id: r.get(2)?,
+        sender_device_id: r.get(3)?,
+        mls_epoch: u64::try_from(ep).unwrap_or(0),
+        mls_generation: u32::try_from(generation).unwrap_or(0),
+        lamport_clock: u64::try_from(lc).unwrap_or(0),
+        body_text: r.get(7)?,
+        delivery_status: r.get(8)?,
+        created_at: r.get(9)?,
+        received_at: r.get(10)?,
+        delivered_at: r.get(11)?,
+        read_at: r.get(12)?,
+    })
+}
+
 fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
     let has_migrations_table: bool = conn
         .query_row(
@@ -515,6 +539,18 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         tx.commit()
             .map_err(|err| SubrosaError::Storage(err.to_string()))?;
     }
+    if !is_migration_applied(conn, 7)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 7, include_str!("../migrations/0007_file_transfers.sql"), false)?;
+        tx.commit()?;
+    }
+    if !is_migration_applied(conn, 8)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 8, include_str!("../migrations/0008_file_transfers_v2.sql"), false)?;
+        tx.commit()?;
+    }
+    // Eine beim Beenden unterbrochene Vorbereitung wurde nie angeboten und ist wertlos.
+    conn.execute("DELETE FROM file_transfers WHERE state = 'preparing'", [])?;
     Ok(())
 }
 
@@ -1903,44 +1939,30 @@ impl Storage {
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
     pub fn list_messages(&self, conversation_id: &str) -> Result<Vec<MessageRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT message_id, conversation_id, sender_account_id, sender_device_id,
-                        mls_epoch, mls_generation, lamport_clock, body_text,
-                        delivery_status, created_at, received_at, delivered_at, read_at
-                 FROM messages
-                 WHERE conversation_id = ?1
-                 ORDER BY created_at ASC, lamport_clock ASC;",
-            )
-            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![conversation_id], |r| {
-                let ep: i64 = r.get(4)?;
-                let generation: i64 = r.get(5)?;
-                let lc: i64 = r.get(6)?;
-                Ok(MessageRecord {
-                    message_id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    sender_account_id: r.get(2)?,
-                    sender_device_id: r.get(3)?,
-                    mls_epoch: u64::try_from(ep).unwrap_or(0),
-                    mls_generation: u32::try_from(generation).unwrap_or(0),
-                    lamport_clock: u64::try_from(lc).unwrap_or(0),
-                    body_text: r.get(7)?,
-                    delivery_status: r.get(8)?,
-                    created_at: r.get(9)?,
-                    received_at: r.get(10)?,
-                    delivered_at: r.get(11)?,
-                    read_at: r.get(12)?,
-                })
-            })
-            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| SubrosaError::Storage(e.to_string()))?);
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare(&format!(
+            "{MESSAGE_COLUMNS} WHERE conversation_id=?1 ORDER BY created_at, lamport_clock, rowid"
+        ))?;
+        let rows = stmt.query_map([conversation_id], message_record)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Liest ältere Nachrichten anhand eines stabilen Cursors, neueste zuerst.
+    ///
+    /// # Errors
+    /// Meldet Datenbankfehler.
+    pub fn message_page(&self, chat: &str, before: Option<&str>, limit: u32) -> Result<Vec<MessageRecord>> {
+        let cursor = if before.is_some() {
+            "AND (created_at,lamport_clock,rowid) < (SELECT created_at,lamport_clock,rowid FROM messages WHERE message_id=?3 AND conversation_id=?1)"
+        } else { "" };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "{MESSAGE_COLUMNS} WHERE conversation_id=?1 {cursor} ORDER BY created_at DESC, lamport_clock DESC, rowid DESC LIMIT ?2"
+        ))?;
+        let rows = if let Some(id) = before {
+            stmt.query_map(params![chat,limit,id], message_record)?
+        } else {
+            stmt.query_map(params![chat,limit], message_record)?
+        };
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Enqueues a 4-KB-aligned encrypted outbound frame.
@@ -2344,6 +2366,26 @@ mod tests {
 
     fn key_b() -> SecretBox<[u8; 32]> {
         SecretBox::new(Box::new([0x7Bu8; 32]))
+    }
+
+    #[test]
+    fn history_cursor_handles_ties_and_new_arrivals() -> Result<()> {
+        let db = Storage::open_in_memory(&key_a())?;
+        db.connection().execute_batch(
+            "INSERT INTO conversations(conversation_id,mls_group_id,ui_kind,ciphersuite_id,state,created_at,updated_at)
+             VALUES('chat',X'00','direct',1,'active',0,0);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<53)
+             INSERT INTO messages(message_id,conversation_id,sender_account_id,sender_device_id,
+                 mls_epoch,mls_generation,lamport_clock,body_text,delivery_status,created_at,received_at)
+             SELECT printf('m%02d',i),'chat','a','d',1,1,1,'Test','delivered',0,0 FROM n;"
+        )?;
+        let page = db.message_page("chat", None, 51)?;
+        assert_eq!(page.len(), 51);
+        assert_eq!(page[0].message_id, "m53");
+        db.connection().execute("UPDATE messages SET created_at=1 WHERE message_id='m01'", [])?;
+        let older = db.message_page("chat", Some(&page[49].message_id), 51)?;
+        assert_eq!(older.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["m03","m02"]);
+        Ok(())
     }
 
     #[test]

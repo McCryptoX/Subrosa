@@ -17,8 +17,8 @@ Danke für dein Interesse an **Subrosa**. Subrosa ist ein Post-Quanten-Messenger
    - `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`.
 4. **Neutrale Benennung in Oberfläche und App-Paket:**
    - Verwende `tor`, `onion`, `crypto`, `secret` oder `vault` niemals in sichtbaren Texten der Flutter-Oberfläche, im App-Namen, in Bundle-IDs oder in Swift-/Plist-Texten des macOS-Runners.
-5. **Nur Text:**
-   - Subrosa ist bewusst auf Textnachrichten sowie verschlüsselte Steuer- und Quittungsnachrichten beschränkt. Keine Datei-, Bild- oder Audioanhänge, keine Parser für Rich Media, keine Link-Vorschauen und keine WebViews.
+5. **Text und Dateien, keine Medien-Parser:**
+   - Subrosa überträgt Textnachrichten und, im Direktchat, Dateien bis 100 MiB. Dateien bleiben für den Kern reine Bytes: keine Vorschau, kein automatisches Öffnen, keine Bild-, Audio- oder Video-Parser, keine Link-Vorschauen und keine WebViews.
 6. **Protokolländerungen:**
    - Änderungen an Wire-Format, `DeviceCert` oder Datenbankschema bekommen eine neue Version bzw. Migration und einen Hinweis in den Release-Notes, wenn bestehende Kontakte neu verbunden werden müssen.
 

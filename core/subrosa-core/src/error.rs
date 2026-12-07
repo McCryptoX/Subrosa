@@ -63,7 +63,17 @@ pub enum SubrosaError {
     #[error("serialization error: {0}")]
     Serialization(&'static str),
 
+    #[error("{0}")]
+    FileTransfer(&'static str),
+
     /// Filesystem or OS I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<rusqlite::Error> for SubrosaError {
+    fn from(err: rusqlite::Error) -> Self {
+        // Details bleiben für Logs und Diagnose erhalten; `sanitize_user_error` filtert sie für die UI.
+        Self::Storage(err.to_string())
+    }
 }

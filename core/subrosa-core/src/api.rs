@@ -35,6 +35,7 @@ use crate::{
 
 const MAX_OUTBOUND_BATCH: i64 = 16;
 const MAX_FLUSH_PASSES: usize = 4;
+const PARALLEL_SENDS: usize = 4;
 const OUTBOUND_TICK_SECS: u64 = 5;
 const TRANSPORT_START_TIMEOUT: Duration = Duration::from_secs(90);
 const INVITE_SERVICE_GENERATION: u64 = 1;
@@ -877,14 +878,15 @@ fn spawn_network_loops(
                 if let Some(ref mut unlocked) = *prof_guard {
                     match unlocked.engine.process_incoming_wire_frame(&frame) {
                         Ok(action) => {
-                            let keys_changed = matches!(
+                            let outbound_changed = matches!(
                                 action,
                                 crate::engine::InboundAction::ReconnectApplied { .. }
                                     | crate::engine::InboundAction::TransportKeyRotated { .. }
+                                    | crate::engine::InboundAction::FileTransferUpdated
                             );
                             let accepted =
                                 !matches!(action, crate::engine::InboundAction::ForkDetected(_));
-                            (accepted, keys_changed)
+                            (accepted, outbound_changed)
                         }
                         Err(e) => {
                             warn!(error = %e, "ignored invalid inbound frame");
@@ -915,21 +917,26 @@ fn spawn_network_loops(
                     InviteStreamReply::SilentDrop
                 }
             };
+            let wake = matches!(reply, InviteStreamReply::Ack);
             let _ = verdict_tx.send(reply);
+            if wake {
+                trigger_background_flush();
+            }
         }
     });
 
     let transport_for_sync = Arc::clone(transport);
     let outbound_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(OUTBOUND_TICK_SECS));
+        let mut delay = Duration::ZERO;
         loop {
             tokio::select! {
-                _ = interval.tick() => {}
+                () = tokio::time::sleep(delay) => {}
                 () = session().flush_notify.notified() => {}
             }
             if let Err(e) = flush_with_transport(&transport_for_sync, false).await {
                 warn!(error = %e, "periodic outbound flush failed");
             }
+            delay = outbound_wait().await;
         }
     });
 
@@ -1581,6 +1588,196 @@ pub async fn list_conversations() -> std::result::Result<Vec<ConversationDto>, S
     list_conversation_dtos(&unlocked.engine).map_err(sanitize_user_error)
 }
 
+/// Status eines Dateitransfers ohne Schlüssel oder lokale Pfade.
+#[derive(Debug, Clone)]
+pub struct FileTransferDto {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub outgoing: bool,
+    pub state: String,
+    pub confirmed: u64,
+}
+
+fn transfer_id(id: &str) -> std::result::Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(id).map_err(|_| "Ungültige Übertragung.".to_owned())
+}
+
+/// Listet die Übertragungen eines Chats.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+pub async fn list_files(
+    conversation_id: String,
+) -> std::result::Result<Vec<FileTransferDto>, String> {
+    let guard = session().profile.lock().await;
+    guard
+        .as_ref()
+        .ok_or("Profil ist gesperrt.")?
+        .engine
+        .files_in_chat(&conversation_id)
+        .map_err(sanitize_user_error)
+}
+
+/// Führt `f` mit der entsperrten Engine aus und gibt die Profilsperre danach sofort frei.
+async fn with_engine<T>(
+    f: impl FnOnce(&SubrosaEngine) -> Result<T>,
+) -> std::result::Result<T, String> {
+    let guard = session().profile.lock().await;
+    f(&guard.as_ref().ok_or("Profil ist gesperrt.")?.engine).map_err(sanitize_user_error)
+}
+
+const FILE_IO_ERROR: &str = "Die Datei konnte nicht gelesen oder geschrieben werden.";
+
+/// Erstellt einen verschlüsselten Schnappschuss der ausgewählten Datei und bietet ihn an.
+///
+/// Lesen und Verschlüsseln laufen etappenweise außerhalb der Profilsperre, damit
+/// Nachrichten währenddessen weiterlaufen.
+///
+/// # Errors
+/// Die Datei muss lesbar sein und das Größenlimit einhalten.
+pub async fn offer_file(
+    conversation_id: String,
+    path: String,
+    mime: String,
+) -> std::result::Result<(), String> {
+    use crate::engine::file_transfer::{BATCH, part_count, seal_parts};
+    use sha2::{Digest, Sha512_256};
+
+    let path = std::path::PathBuf::from(path);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Dieser Dateiname wird nicht unterstützt.")?
+        .to_owned();
+    let (mut file, size) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path)?;
+        let meta = file.metadata()?;
+        if meta.is_file() {
+            Ok((file, meta.len()))
+        } else {
+            Err(std::io::Error::other("not a regular file"))
+        }
+    })
+    .await
+    .map_err(|_| FILE_IO_ERROR)?
+    .map_err(|_| FILE_IO_ERROR)?;
+    let (id, key) =
+        with_engine(|engine| engine.begin_file_offer(&conversation_id, &name, &mime, size))
+            .await?;
+    let prepared: std::result::Result<(), String> = async {
+        let mut full = Sha512_256::new();
+        let mut first = 0;
+        while first < part_count(size) {
+            let key = key.clone();
+            let (back, hasher, parts) = tokio::task::spawn_blocking(move || {
+                let parts = seal_parts(&mut file, &key, id, size, first, &mut full);
+                (file, full, parts)
+            })
+            .await
+            .map_err(|_| FILE_IO_ERROR)?;
+            file = back;
+            full = hasher;
+            let parts = parts.map_err(sanitize_user_error)?;
+            first += BATCH.min(part_count(size) - first);
+            with_engine(|engine| engine.store_file_parts(id, &parts)).await?;
+        }
+        let hash = full.finalize().into();
+        with_engine(|engine| engine.publish_file_offer(id, hash)).await
+    }
+    .await;
+    if prepared.is_err() {
+        let _ = with_engine(|engine| engine.discard_file_offer(id)).await;
+    }
+    prepared?;
+    trigger_background_flush();
+    Ok(())
+}
+
+/// Nimmt ein Angebot an oder lehnt es ab.
+///
+/// # Errors
+/// Das Angebot muss noch offen sein.
+pub async fn answer_file(id: String, accept: bool) -> std::result::Result<(), String> {
+    let id = transfer_id(&id)?;
+    with_engine(|engine| engine.answer_file(id, accept)).await?;
+    trigger_background_flush();
+    Ok(())
+}
+
+/// Bricht eine Übertragung ab bzw. entfernt sie samt gespeicherter Daten.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+pub async fn remove_file(id: String) -> std::result::Result<(), String> {
+    let id = transfer_id(&id)?;
+    with_engine(|engine| engine.remove_file(id)).await?;
+    trigger_background_flush();
+    Ok(())
+}
+
+/// Exportiert die geprüfte Datei an den vom Nutzer gewählten Zielpfad.
+///
+/// Die Teile werden etappenweise gelesen. Erst wenn die Prüfsumme der ganzen Datei
+/// stimmt, ersetzt die temporäre Datei das Ziel.
+///
+/// # Errors
+/// Die Übertragung muss vollständig sein und das Ziel beschreibbar.
+pub async fn export_file(id: String, path: String) -> std::result::Result<(), String> {
+    use crate::engine::file_transfer::{Hash, open_part, part_count};
+    use sha2::{Digest, Sha512_256};
+    use std::io::Write;
+
+    let id = transfer_id(&id)?;
+    let (size, key, hash) = with_engine(|engine| engine.file_export_info(id)).await?;
+    let target = std::path::PathBuf::from(path);
+    let dir = target.parent().ok_or(FILE_IO_ERROR)?.to_path_buf();
+    let mut temp = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(dir))
+        .await
+        .map_err(|_| FILE_IO_ERROR)?
+        .map_err(|_| FILE_IO_ERROR)?;
+    let mut full = Sha512_256::new();
+    let mut next = 0;
+    while next < part_count(size) {
+        let parts = with_engine(|engine| engine.sealed_file_parts(id, next)).await?;
+        if parts.is_empty() {
+            return Err(FILE_IO_ERROR.into());
+        }
+        let key = key.clone();
+        let (back, hasher, written) = tokio::task::spawn_blocking(move || {
+            let mut written = 0;
+            let result = parts.iter().try_for_each(|(index, sealed)| {
+                if *index != next + written {
+                    return Err(());
+                }
+                let plain = open_part(&key, id, *index, size, sealed).map_err(|_| ())?;
+                full.update(&*plain);
+                temp.write_all(&plain).map_err(|_| ())?;
+                written += 1;
+                Ok(())
+            });
+            (temp, full, result.map(|()| written))
+        })
+        .await
+        .map_err(|_| FILE_IO_ERROR)?;
+        temp = back;
+        full = hasher;
+        next += written.map_err(|()| "Die Datei ist beschädigt und wurde nicht gespeichert.")?;
+    }
+    if Hash::from(full.finalize()) != hash {
+        return Err("Die Datei ist beschädigt und wurde nicht gespeichert.".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        temp.as_file().sync_all()?;
+        temp.persist(target).map_err(|err| err.error)?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| FILE_IO_ERROR)?
+    .map_err(|_| FILE_IO_ERROR.to_owned())
+}
+
 /// Lists all messages inside a conversation in chronological order.
 ///
 /// # Errors
@@ -1594,6 +1791,23 @@ pub async fn list_messages(
         .as_ref()
         .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
     list_message_dtos(&unlocked.engine, &conversation_id).map_err(sanitize_user_error)
+}
+
+/// Liest eine Seite im Chat, mit der jüngsten Nachricht zuerst.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+pub async fn list_message_page(
+    conversation_id: String,
+    before: Option<String>,
+) -> std::result::Result<Vec<MessageDto>, String> {
+    let guard = session().profile.lock().await;
+    let engine = &guard.as_ref().ok_or("Profil ist gesperrt.")?.engine;
+    let records = engine
+        .storage()
+        .message_page(&conversation_id, before.as_deref(), 51)
+        .map_err(sanitize_user_error)?;
+    message_dtos(engine, &conversation_id, records).map_err(sanitize_user_error)
 }
 
 /// Encrypts a pure-text message with MLS + PQ-hybrid outer envelope, queues it locally,
@@ -1620,10 +1834,10 @@ pub async fn send_text_message(
             .engine
             .queue_text_message(&conversation_id, trimmed)
             .map_err(sanitize_user_error)?;
-        list_message_dtos(&unlocked.engine, &conversation_id)
-            .map_err(sanitize_user_error)?
-            .into_iter()
-            .find(|m| m.message_id == message_id)
+        let record = unlocked.engine.storage().get_message(&message_id).map_err(sanitize_user_error)?
+            .ok_or("Gesendete Nachricht wurde nicht gefunden.")?;
+        message_dtos(&unlocked.engine, &conversation_id, vec![record])
+            .map_err(sanitize_user_error)?.pop()
             .ok_or_else(|| "Gesendete Nachricht wurde nicht gefunden.".to_owned())?
     };
 
@@ -1749,6 +1963,14 @@ pub async fn save_network_settings(
         .map_err(sanitize_user_error)
 }
 
+async fn outbound_wait() -> Duration {
+    let guard = session().profile.lock().await;
+    let empty = guard
+        .as_ref()
+        .is_some_and(|s| matches!(s.engine.storage().count_pending_outbound(), Ok(0)));
+    Duration::from_secs(if empty { 60 } else { OUTBOUND_TICK_SECS })
+}
+
 fn trigger_background_flush() {
     session().flush_notify.notify_one();
 }
@@ -1787,6 +2009,8 @@ async fn flush_with_transport(
 async fn flush_unlocked(
     transport: &Arc<SubrosaTransport>,
 ) -> Result<crate::queue::QueueBatchStats> {
+    use futures::StreamExt;
+
     let mut total = crate::queue::QueueBatchStats::default();
     for pass in 0..MAX_FLUSH_PASSES {
         let now = current_unix_ts();
@@ -1812,22 +2036,27 @@ async fn flush_unlocked(
             break;
         }
 
-        let mut outcomes = Vec::with_capacity(prepared.len());
-        for item in prepared {
-            let outcome = match &item.target {
-                PreparedTarget::Invalid(code) => OutboundAttemptResult::Permanent(code),
-                PreparedTarget::Ready(endpoint) => {
-                    match transport.send_frame(endpoint, &item.padded_payload).await {
-                        Ok(()) => OutboundAttemptResult::Acked,
-                        Err(SubrosaError::Padding(_) | SubrosaError::InvalidEndpoint) => {
-                            OutboundAttemptResult::Permanent("invalid_frame_or_endpoint")
+        // Mehrere Frames gleichzeitig: Jeder Frame wartet sonst eine volle Tor-Rundreise
+        // auf seine Quittung. MLS toleriert die dadurch mögliche Umsortierung.
+        let outcomes: Vec<_> = futures::stream::iter(prepared)
+            .map(|item| async move {
+                let outcome = match &item.target {
+                    PreparedTarget::Invalid(code) => OutboundAttemptResult::Permanent(code),
+                    PreparedTarget::Ready(endpoint) => {
+                        match transport.send_frame(endpoint, &item.padded_payload).await {
+                            Ok(()) => OutboundAttemptResult::Acked,
+                            Err(SubrosaError::Padding(_) | SubrosaError::InvalidEndpoint) => {
+                                OutboundAttemptResult::Permanent("invalid_frame_or_endpoint")
+                            }
+                            Err(_) => OutboundAttemptResult::Transient("transport_unreachable"),
                         }
-                        Err(_) => OutboundAttemptResult::Transient("transport_unreachable"),
                     }
-                }
-            };
-            outcomes.push((item, outcome));
-        }
+                };
+                (item, outcome)
+            })
+            .buffered(PARALLEL_SENDS)
+            .collect()
+            .await;
 
         let finish_ts = current_unix_ts();
         let pass_stats = {
@@ -1960,6 +2189,7 @@ fn sanitize_transport_error(detail: &str) -> String {
 
 fn sanitize_user_error(err: SubrosaError) -> String {
     match err {
+        SubrosaError::FileTransfer(msg) => msg.to_owned(),
         SubrosaError::Crypto(msg) if msg.contains("root key mismatch") => {
             "Sicherheitswarnung: Diese Einladung gibt sich als bekannter Kontakt aus, \
              verwendet aber eine andere Identität. Der Vorgang wurde abgebrochen."
@@ -2075,12 +2305,16 @@ pub(crate) fn list_message_dtos(
     engine: &SubrosaEngine,
     conversation_id: &str,
 ) -> Result<Vec<MessageDto>> {
+    let records = engine.storage().list_messages(conversation_id)?;
+    message_dtos(engine, conversation_id, records)
+}
+
+fn message_dtos(engine: &SubrosaEngine, conversation_id: &str, records: Vec<MessageRecord>) -> Result<Vec<MessageDto>> {
     let storage = engine.storage();
     let local_device_id = engine.local_device_id();
     let local_display_name = engine.display_name().to_owned();
     let receipts_enabled = engine.read_receipts_enabled().unwrap_or(true);
     let contacts = storage.list_contacts()?;
-    let records: Vec<MessageRecord> = storage.list_messages(conversation_id)?;
     let delivery_details = storage.outbound_delivery_details(conversation_id)?;
     Ok(records
         .into_iter()
