@@ -450,3 +450,40 @@ async fn test_restart_in_same_process_keeps_endpoint_reachable() -> Result<()> {
     );
     Ok(())
 }
+
+/// Startet frisch (ohne Verzeichnis-Cache) nur über die eingebauten Brücken eines Modus.
+async fn bootstrap_over_builtin_bridges(mode: TransportMode) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = NetworkConfig {
+        mode,
+        bridge_lines: Vec::new(),
+        ..NetworkConfig::default()
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let transport = tokio::time::timeout(
+        Duration::from_secs(300),
+        SubrosaTransport::start(
+            &dir.path().join("state"),
+            &dir.path().join("cache"),
+            &cfg,
+            "subrosa-builtin",
+            tx,
+        ),
+    )
+    .await
+    .map_err(|_| SubrosaError::Transport("bootstrap over built-in bridges timed out".into()))??;
+    drop(transport);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live Tor network E2E"]
+async fn test_bootstrap_over_builtin_snowflake() -> Result<()> {
+    bootstrap_over_builtin_bridges(TransportMode::BridgeSnowflake).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live Tor network E2E"]
+async fn test_bootstrap_over_builtin_obfs4() -> Result<()> {
+    bootstrap_over_builtin_bridges(TransportMode::BridgeObfs4).await
+}

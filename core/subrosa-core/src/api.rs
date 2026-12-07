@@ -28,8 +28,8 @@ use crate::{
     transport::{
         ConnectionTelemetryState, EndpointHandle, InviteFrameVerdict, InviteStreamExchange,
         InviteStreamReply, NetworkConfig, ProxyConfig, ReachabilityState, SharedTelemetry,
-        SubrosaTransport, TransportMode, build_proxy_protocol, default_lyrebird_path,
-        parse_bridge_line,
+        FallbackPolicy, SubrosaTransport, TransportMode, build_proxy_protocol,
+        default_lyrebird_path, next_fallback_mode, parse_bridge_line,
     },
 };
 
@@ -37,6 +37,9 @@ const MAX_OUTBOUND_BATCH: i64 = 16;
 const MAX_FLUSH_PASSES: usize = 4;
 const PARALLEL_SENDS: usize = 4;
 const OUTBOUND_TICK_SECS: u64 = 5;
+const FALLBACK_POLL: Duration = Duration::from_secs(10);
+const FALLBACK_GRACE_DIRECT: Duration = Duration::from_secs(90);
+const FALLBACK_GRACE_BRIDGE: Duration = Duration::from_secs(180);
 const TRANSPORT_START_TIMEOUT: Duration = Duration::from_secs(90);
 const INVITE_SERVICE_GENERATION: u64 = 1;
 
@@ -229,6 +232,8 @@ pub struct NetworkSettingsDto {
     pub proxy_username: Option<String>,
     /// Whether a proxy password is already stored in `SQLCipher`.
     pub has_proxy_password: bool,
+    /// Verhalten bei blockiertem Tor (`off`, `ask`, `auto`).
+    pub fallback_policy: String,
 }
 
 /// Single live status or traffic event for the connection monitor console.
@@ -261,6 +266,8 @@ pub struct ConnectionTelemetryDto {
     pub invite_endpoint_state: String,
     /// Active transport mode (`direct`, `obfs4`, `webtunnel`).
     pub transport_mode: String,
+    /// Angebotener Ausweich-Modus (Anzeigename), wenn Tor blockiert ist.
+    pub fallback_offer: Option<String>,
     /// Whether an upstream HTTP CONNECT proxy is configured.
     pub proxy_active: bool,
     /// Unix timestamp when current session became online.
@@ -301,6 +308,12 @@ struct NetworkRuntimeState {
     invite_tx: Option<mpsc::Sender<InviteStreamExchange>>,
     bg_tasks: Vec<JoinHandle<()>>,
     generation: u64,
+    /// Tatsächlich genutzter Modus (eingestellter Modus oder Ausweich-Modus).
+    active_mode: Option<TransportMode>,
+    /// Ausweich-Modus, der beim nächsten Start statt der direkten Verbindung genutzt wird.
+    fallback_override: Option<TransportMode>,
+    /// Angebotener Ausweich-Modus, der auf Bestätigung wartet.
+    fallback_offer: Option<TransportMode>,
 }
 
 impl NetworkRuntimeState {
@@ -313,6 +326,9 @@ impl NetworkRuntimeState {
             invite_tx: None,
             bg_tasks: Vec::new(),
             generation: 0,
+            active_mode: None,
+            fallback_override: None,
+            fallback_offer: None,
         }
     }
 }
@@ -645,19 +661,15 @@ pub async fn handle_system_network_change(available: bool) -> std::result::Resul
 }
 
 async fn start_network_inner(recovering: bool) -> std::result::Result<ProfileStatusDto, String> {
-    let (net_cfg, onion_seed, state_dir, cache_dir, data_dir_str) = {
+    let pending_override = session().network.lock().await.fallback_override;
+    let (net_cfg, policy, watch_fallback, onion_seed, state_dir, cache_dir, data_dir_str) = {
         let guard = session().profile.lock().await;
         let unlocked = guard
             .as_ref()
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
-        let mut cfg = unlocked
-            .engine
-            .load_network_config()
-            .map_err(sanitize_user_error)?;
-        if cfg.pt_binary_path.is_none() {
-            cfg.pt_binary_path = default_lyrebird_path();
-        }
-        validate_network_config(&cfg).map_err(sanitize_user_error)?;
+        let (cfg, policy, watch_fallback) =
+            effective_network_config(&unlocked.engine, pending_override)
+                .map_err(sanitize_user_error)?;
         let onion_seed = unlocked
             .engine
             .unwrap_onion_seed()
@@ -666,12 +678,15 @@ async fn start_network_inner(recovering: bool) -> std::result::Result<ProfileSta
         let net_root = unlocked.data_dir.join("net");
         (
             cfg,
+            policy,
+            watch_fallback,
             onion_seed,
             net_root.join("state"),
             net_root.join("cache"),
             unlocked.data_dir.to_string_lossy().into_owned(),
         )
     };
+    let active_mode = net_cfg.mode;
 
     let mut initial_tel = ConnectionTelemetryState::offline();
     if recovering {
@@ -703,9 +718,19 @@ async fn start_network_inner(recovering: bool) -> std::result::Result<ProfileSta
         net.status = "connecting".into();
         net.last_error = None;
         net.telemetry = Arc::clone(&telemetry);
+        net.active_mode = Some(active_mode);
+        net.fallback_offer = None;
         net.generation
     };
 
+    let watchdog = watch_fallback.then(|| {
+        tokio::spawn(fallback_watchdog(
+            generation,
+            active_mode,
+            policy,
+            Arc::clone(&telemetry),
+        ))
+    });
     let startup_handle = tokio::spawn(bootstrap_network_task(
         generation,
         net_cfg,
@@ -719,8 +744,12 @@ async fn start_network_inner(recovering: bool) -> std::result::Result<ProfileSta
         let mut net = session().network.lock().await;
         if net.generation == generation {
             net.bg_tasks.push(startup_handle);
+            net.bg_tasks.extend(watchdog);
         } else {
             startup_handle.abort();
+            if let Some(task) = watchdog {
+                task.abort();
+            }
         }
     }
 
@@ -960,6 +989,139 @@ pub async fn stop_network() -> std::result::Result<ProfileStatusDto, String> {
     Ok(get_profile_status(data_dir).await)
 }
 
+/// Eingestellte Netzwerkkonfiguration, bei blockierter Direktverbindung mit Ausweich-Modus.
+/// Liefert außerdem, ob der Wächter für das Ausweichen laufen soll.
+fn effective_network_config(
+    engine: &SubrosaEngine,
+    pending_override: Option<TransportMode>,
+) -> Result<(NetworkConfig, FallbackPolicy, bool)> {
+    let mut cfg = engine.load_network_config()?;
+    if cfg.pt_binary_path.is_none() {
+        cfg.pt_binary_path = default_lyrebird_path();
+    }
+    let (policy, last_working) = engine.network_fallback()?;
+    // Ausweichen gibt es nur aus der direkten Verbindung heraus und nur mit Transport-Modul.
+    let watch_fallback = cfg.mode == TransportMode::Direct
+        && policy != FallbackPolicy::Off
+        && cfg.pt_binary_path.as_ref().is_some_and(|p| p.is_file());
+    if watch_fallback && let Some(mode) = pending_override.or(last_working) {
+        cfg.mode = mode;
+        cfg.bridge_lines = Vec::new();
+    }
+    validate_network_config(&cfg)?;
+    Ok((cfg, policy, watch_fallback))
+}
+
+/// Anzeigename eines Transportmodus.
+const fn transport_label(mode: TransportMode) -> &'static str {
+    match mode {
+        TransportMode::Direct => "Direkt",
+        TransportMode::BridgeSnowflake => "Snowflake",
+        TransportMode::BridgeObfs4 => "obfs4",
+        TransportMode::BridgeWebTunnel => "WebTunnel",
+    }
+}
+
+/// Wartet, ob Tor über `mode` erreichbar wird, und wechselt sonst je nach Einstellung
+/// auf den nächsten Ausweich-Modus oder bietet ihn an.
+async fn fallback_watchdog(
+    generation: u64,
+    mode: TransportMode,
+    policy: FallbackPolicy,
+    telemetry: SharedTelemetry,
+) {
+    let grace = if mode == TransportMode::Direct {
+        FALLBACK_GRACE_DIRECT
+    } else {
+        FALLBACK_GRACE_BRIDGE
+    };
+    let started = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(FALLBACK_POLL).await;
+        if session().network.lock().await.generation != generation {
+            return;
+        }
+        if telemetry.read().await.tor_ready == Some(true) {
+            if mode != TransportMode::Direct {
+                let guard = session().profile.lock().await;
+                if let Some(ref unlocked) = *guard
+                    && let Err(err) = unlocked.engine.set_network_fallback(policy, Some(mode))
+                {
+                    warn!(error = %err, "could not remember working fallback");
+                }
+            }
+            return;
+        }
+        if started.elapsed() >= grace {
+            break;
+        }
+    }
+    let Some(next) = next_fallback_mode(mode) else {
+        telemetry.write().await.push_event(
+            "warn",
+            "Auch über die eingebauten Brücken kommt keine Verbindung zum Tor-Netz zustande.",
+        );
+        return;
+    };
+    let label = transport_label(next);
+    {
+        let mut state = session().network.lock().await;
+        if state.generation != generation {
+            return;
+        }
+        if policy == FallbackPolicy::Auto {
+            state.fallback_override = Some(next);
+        } else {
+            state.fallback_offer = Some(next);
+        }
+    }
+    if policy == FallbackPolicy::Ask {
+        telemetry.write().await.push_event(
+            "warn",
+            format!("Tor scheint blockiert. Im Verbindungsmonitor kannst du auf {label} wechseln."),
+        );
+        return;
+    }
+    telemetry
+        .write()
+        .await
+        .push_event("warn", format!("Tor ist blockiert. Wechsle auf {label}."));
+    // Eigener Task: Der Neustart beendet alle Hintergrund-Tasks, auch diesen Wächter.
+    tokio::spawn(async move {
+        let _lifecycle = session().network_lifecycle.lock().await;
+        if session().network.lock().await.generation != generation {
+            return;
+        }
+        if let Err(err) = restart_network_boxed().await {
+            warn!(error = %err, "fallback restart failed");
+        }
+    });
+}
+
+/// Bricht die Typ-Rekursion zwischen Neustart und Wächter auf.
+fn restart_network_boxed() -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<ProfileStatusDto, String>> + Send>,
+> {
+    Box::pin(start_network_inner(false))
+}
+
+/// Wechselt auf den angebotenen Ausweich-Modus.
+///
+/// # Errors
+/// Meldet, wenn kein Wechsel angeboten ist oder der Neustart scheitert.
+pub async fn accept_network_fallback() -> std::result::Result<ProfileStatusDto, String> {
+    let _lifecycle = session().network_lifecycle.lock().await;
+    {
+        let mut net = session().network.lock().await;
+        let offer = net
+            .fallback_offer
+            .take()
+            .ok_or("Es wird gerade kein Wechsel angeboten.")?;
+        net.fallback_override = Some(offer);
+    }
+    start_network_inner(false).await
+}
+
 async fn stop_network_inner() {
     let (tasks, transport) = {
         let mut disconnected = ConnectionTelemetryState::offline();
@@ -970,6 +1132,8 @@ async fn stop_network_inner() {
         net.status = "offline".into();
         net.last_error = None;
         net.invite_tx = None;
+        net.active_mode = None;
+        net.fallback_offer = None;
         net.telemetry = Arc::new(RwLock::new(disconnected));
         let tasks = std::mem::take(&mut net.bg_tasks);
         let transport = net.transport.take();
@@ -1052,13 +1216,15 @@ pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
 
 /// Returns live in-memory overlay connection telemetry without leaking addresses or secrets.
 pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
-    let (network_state, network_error, telemetry_handle, paused) = {
+    let (network_state, network_error, telemetry_handle, paused, active_mode, fallback_offer) = {
         let net = session().network.lock().await;
         (
             net.status.clone(),
             net.last_error.clone(),
             net.telemetry.clone(),
             net.transport.is_some() && net.status == "connecting",
+            net.active_mode,
+            net.fallback_offer,
         )
     };
     let snap = telemetry_handle.read().await.clone();
@@ -1068,7 +1234,11 @@ pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
         if let Some(ref unlocked) = *guard {
             let pending = unlocked.engine.count_pending_outbound().unwrap_or(0);
             match unlocked.engine.load_network_config() {
-                Ok(cfg) => (cfg.mode.as_str().to_owned(), cfg.proxy.is_some(), pending),
+                Ok(cfg) => (
+                    active_mode.unwrap_or(cfg.mode).as_str().to_owned(),
+                    cfg.proxy.is_some(),
+                    pending,
+                ),
                 Err(_) => ("direct".to_owned(), false, pending),
             }
         } else {
@@ -1085,6 +1255,7 @@ pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
         main_endpoint_problem: snap.main_endpoint_problem.filter(|_| !paused).map(str::to_owned),
         invite_endpoint_state: endpoint_status(snap.invite_endpoint_state, paused),
         transport_mode,
+        fallback_offer: fallback_offer.map(|mode| transport_label(mode).to_owned()),
         proxy_active,
         connected_since_unix: snap.connected_since_unix,
         last_activity_unix: snap.last_activity_unix,
@@ -1901,6 +2072,10 @@ pub async fn get_network_settings() -> std::result::Result<NetworkSettingsDto, S
         .engine
         .load_network_config()
         .map_err(sanitize_user_error)?;
+    let (fallback_policy, _) = unlocked
+        .engine
+        .network_fallback()
+        .map_err(sanitize_user_error)?;
     let (proxy_enabled, proxy_host, proxy_port, proxy_username, has_proxy_password) =
         match cfg.proxy {
             Some(p) => (
@@ -1923,6 +2098,7 @@ pub async fn get_network_settings() -> std::result::Result<NetworkSettingsDto, S
         proxy_port,
         proxy_username,
         has_proxy_password,
+        fallback_policy: fallback_policy.as_str().to_owned(),
     })
 }
 
@@ -1952,6 +2128,7 @@ pub async fn save_network_settings(
         proxy_password.filter(|s| !s.is_empty())
     };
 
+    let policy = FallbackPolicy::parse(&dto.fallback_policy).map_err(sanitize_user_error)?;
     let mut cfg = network_config_from_dto(dto, existing_password).map_err(sanitize_user_error)?;
     if cfg.pt_binary_path.is_none() {
         cfg.pt_binary_path = default_lyrebird_path();
@@ -1960,7 +2137,17 @@ pub async fn save_network_settings(
     unlocked
         .engine
         .save_network_config(&cfg)
-        .map_err(sanitize_user_error)
+        .map_err(sanitize_user_error)?;
+    // Neue Einstellungen gelten ab jetzt; ein gemerkter Ausweich-Modus verfällt.
+    unlocked
+        .engine
+        .set_network_fallback(policy, None)
+        .map_err(sanitize_user_error)?;
+    drop(guard);
+    let mut net = session().network.lock().await;
+    net.fallback_override = None;
+    net.fallback_offer = None;
+    Ok(())
 }
 
 async fn outbound_wait() -> Duration {
@@ -2082,9 +2269,9 @@ fn validate_network_config(cfg: &NetworkConfig) -> Result<()> {
         let _ = build_proxy_protocol(proxy)?;
     }
     if cfg.mode != TransportMode::Direct {
-        if cfg.bridge_lines.is_empty() {
+        if cfg.effective_bridge_lines().is_empty() {
             return Err(SubrosaError::BridgeConfig(
-                "Für den Brücken-Modus ist mindestens eine Brücken-Zeile erforderlich.",
+                "Für WebTunnel ist mindestens eine eigene Brücken-Zeile erforderlich.",
             ));
         }
         for line in &cfg.bridge_lines {
@@ -2483,6 +2670,7 @@ mod tests {
                 proxy_port: Some(8080),
                 proxy_username: Some("corp".into()),
                 has_proxy_password: false,
+                fallback_policy: "auto".into(),
             },
             Some("proxy-pass".into()),
             false,
@@ -2494,6 +2682,7 @@ mod tests {
         assert_eq!(loaded.proxy_host.as_deref(), Some("127.0.0.1"));
         assert_eq!(loaded.proxy_port, Some(8080));
         assert!(loaded.has_proxy_password);
+        assert_eq!(loaded.fallback_policy, "auto");
 
         handle_system_network_change(false).await?;
         handle_system_network_change(true).await?;

@@ -391,6 +391,36 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
           const SizedBox(height: 10),
           _buildOfflineHint(t.pendingOutbound),
         ],
+        if (t.fallbackOffer != null) ...<Widget>[
+          const SizedBox(height: 10),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: <Widget>[
+                  const Icon(Icons.alt_route),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      'Die Verbindung scheint blockiert. Subrosa kann es über eine eingebaute Brücke versuchen.',
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton(
+                    onPressed: () async {
+                      try {
+                        await api.acceptNetworkFallback();
+                      } catch (_) {
+                        // Der Verbindungsmonitor zeigt den Fehler beim nächsten Abruf.
+                      }
+                    },
+                    child: Text('Über ${t.fallbackOffer} verbinden'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (effectiveError != null && effectiveError.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
           Container(

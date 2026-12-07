@@ -7,7 +7,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `fallback_watchdog`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -95,6 +95,13 @@ Future<void> handleSystemNetworkChange({required bool available}) => RustLib
 /// Never returns an error in normal operation.
 Future<ProfileStatusDto> stopNetwork() =>
     RustLib.instance.api.crateApiStopNetwork();
+
+/// Wechselt auf den angebotenen Ausweich-Modus.
+///
+/// # Errors
+/// Meldet, wenn kein Wechsel angeboten ist oder der Neustart scheitert.
+Future<ProfileStatusDto> acceptNetworkFallback() =>
+    RustLib.instance.api.crateApiAcceptNetworkFallback();
 
 /// Returns the current profile & network status without exposing secrets or endpoints.
 Future<ProfileStatusDto> getProfileStatus({required String dataDir}) =>
@@ -450,6 +457,9 @@ class ConnectionTelemetryDto {
   /// Active transport mode (`direct`, `obfs4`, `webtunnel`).
   final String transportMode;
 
+  /// Angebotener Ausweich-Modus (Anzeigename), wenn Tor blockiert ist.
+  final String? fallbackOffer;
+
   /// Whether an upstream HTTP CONNECT proxy is configured.
   final bool proxyActive;
 
@@ -492,6 +502,7 @@ class ConnectionTelemetryDto {
     this.mainEndpointProblem,
     required this.inviteEndpointState,
     required this.transportMode,
+    this.fallbackOffer,
     required this.proxyActive,
     this.connectedSinceUnix,
     this.lastActivityUnix,
@@ -515,6 +526,7 @@ class ConnectionTelemetryDto {
       mainEndpointProblem.hashCode ^
       inviteEndpointState.hashCode ^
       transportMode.hashCode ^
+      fallbackOffer.hashCode ^
       proxyActive.hashCode ^
       connectedSinceUnix.hashCode ^
       lastActivityUnix.hashCode ^
@@ -540,6 +552,7 @@ class ConnectionTelemetryDto {
           mainEndpointProblem == other.mainEndpointProblem &&
           inviteEndpointState == other.inviteEndpointState &&
           transportMode == other.transportMode &&
+          fallbackOffer == other.fallbackOffer &&
           proxyActive == other.proxyActive &&
           connectedSinceUnix == other.connectedSinceUnix &&
           lastActivityUnix == other.lastActivityUnix &&
@@ -952,6 +965,9 @@ class NetworkSettingsDto {
   /// Whether a proxy password is already stored in `SQLCipher`.
   final bool hasProxyPassword;
 
+  /// Verhalten bei blockiertem Tor (`off`, `ask`, `auto`).
+  final String fallbackPolicy;
+
   const NetworkSettingsDto({
     required this.transportMode,
     required this.bridgeLines,
@@ -961,6 +977,7 @@ class NetworkSettingsDto {
     this.proxyPort,
     this.proxyUsername,
     required this.hasProxyPassword,
+    required this.fallbackPolicy,
   });
 
   @override
@@ -972,7 +989,8 @@ class NetworkSettingsDto {
       proxyHost.hashCode ^
       proxyPort.hashCode ^
       proxyUsername.hashCode ^
-      hasProxyPassword.hashCode;
+      hasProxyPassword.hashCode ^
+      fallbackPolicy.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -986,7 +1004,8 @@ class NetworkSettingsDto {
           proxyHost == other.proxyHost &&
           proxyPort == other.proxyPort &&
           proxyUsername == other.proxyUsername &&
-          hasProxyPassword == other.hasProxyPassword;
+          hasProxyPassword == other.hasProxyPassword &&
+          fallbackPolicy == other.fallbackPolicy;
 }
 
 /// UI-safe summary of local profile lock state, identity metadata, and network health.

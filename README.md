@@ -95,6 +95,7 @@ Starte das Installationsprogramm und öffne danach **Subrosa** im Startmenü. De
 | **Sauberes Löschen** | Nachrichten, Warteschlangen-Einträge, Kontakte und MLS-Gruppenzustand werden atomar aus SQLCipher entfernt; spätere Nachrichten gelöschter Kontakte werden abgewiesen. |
 | **Zweistufige Schlüssel und stille Wiederherstellung** | Hybrider Root-Schlüssel (`Ed25519 + ML-DSA-87`) und `DeviceCert` v3, das auch den MLS-Signaturschlüssel des Geräts bindet. Verschlüsselte `*.subrosa-backup`-Dateien, nach deren Wiederherstellung Kontakte automatisch neu verbunden werden, ohne die Verifikation zu verlieren. |
 | **Robuster Transport** | Eingebettetes Arti `0.49.0`, Wiederaufbau nach Verbindungsabbrüchen hinter CGNAT oder im Mobilfunk, HTTP-CONNECT-Proxy mit Anmeldung, Brücken (`WebTunnel`, `obfs4`, `Snowflake`) und Live-Verbindungsmonitor. |
+| **Automatische Brücken** | Ist das Tor-Netz blockiert, bietet Subrosa den Wechsel auf eingebaute Brücken an (erst Snowflake, dann obfs4) oder wechselt auf Wunsch selbständig. Die zuletzt funktionierende Methode wird beim nächsten Start zuerst versucht. Die eingebauten Brücken stammen aus Tors offiziellem Verteildienst. |
 | **macOS-Integration** | Automatisches Entsperren über den Schlüsselbund, Menüleisten-Symbol mit Ungelesen-Zähler und per CI geprüfte neutrale Benennung in Oberfläche und App-Paket. |
 
 <details>

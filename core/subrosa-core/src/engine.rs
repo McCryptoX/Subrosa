@@ -48,8 +48,8 @@ use crate::{
         OneTimeInviteRecord, OutboundQueueItem, Storage, current_unix_ts,
     },
     transport::{
-        EndpointHandle, InviteStreamReply, NetworkConfig, ProxyConfig, TransportMode,
-        derive_onion_endpoint_from_seed,
+        EndpointHandle, FallbackPolicy, InviteStreamReply, NetworkConfig, ProxyConfig,
+        TransportMode, derive_onion_endpoint_from_seed,
     },
 };
 
@@ -3991,6 +3991,47 @@ impl SubrosaEngine {
                 proxy_password,
                 updated_at: current_unix_ts(),
             })
+    }
+
+    /// Verhalten bei blockiertem Tor und zuletzt funktionierender Ausweich-Modus.
+    ///
+    /// # Errors
+    /// Meldet Datenbankfehler.
+    pub fn network_fallback(&self) -> Result<(FallbackPolicy, Option<TransportMode>)> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(String, Option<String>)> = self
+            .storage
+            .connection()
+            .query_row(
+                "SELECT policy, last_mode FROM network_fallback WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((policy, last)) = row else {
+            return Ok((FallbackPolicy::Ask, None));
+        };
+        Ok((
+            FallbackPolicy::parse(&policy)?,
+            last.as_deref().map(TransportMode::parse).transpose()?,
+        ))
+    }
+
+    /// Speichert das Verhalten bei blockiertem Tor und den zuletzt funktionierenden Ausweich-Modus.
+    ///
+    /// # Errors
+    /// Meldet Datenbankfehler.
+    pub fn set_network_fallback(
+        &self,
+        policy: FallbackPolicy,
+        last_mode: Option<TransportMode>,
+    ) -> Result<()> {
+        self.storage.connection().execute(
+            "INSERT INTO network_fallback(singleton_id, policy, last_mode) VALUES(1, ?1, ?2)
+             ON CONFLICT(singleton_id) DO UPDATE SET policy = excluded.policy, last_mode = excluded.last_mode",
+            rusqlite::params![policy.as_str(), last_mode.map(TransportMode::as_str)],
+        )?;
+        Ok(())
     }
 
     /// Accesses the internal unwrapped device seed strictly for cryptographic verification/tests.

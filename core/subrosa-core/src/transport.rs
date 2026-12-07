@@ -204,6 +204,78 @@ pub struct NetworkConfig {
     pub proxy: Option<ProxyConfig>,
 }
 
+/// Eingebaute Brücken aus Tors Moat-Dienst, aktualisiert über `scripts/update_builtin_bridges.sh`.
+static BUILTIN_BRIDGES: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/builtin_bridges.json")).unwrap_or_default()
+});
+
+/// Eingebaute Brücken-Zeilen für Snowflake und obfs4. `WebTunnel` hat keine eingebauten Brücken.
+#[must_use]
+pub fn builtin_bridge_lines(mode: TransportMode) -> &'static [String] {
+    mode.pt_protocol_name()
+        .filter(|name| *name != "webtunnel")
+        .and_then(|name| BUILTIN_BRIDGES.get(name))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Nächster Ausweich-Modus, wenn die Verbindung über `current` blockiert ist.
+#[must_use]
+pub const fn next_fallback_mode(current: TransportMode) -> Option<TransportMode> {
+    match current {
+        TransportMode::Direct => Some(TransportMode::BridgeSnowflake),
+        TransportMode::BridgeSnowflake => Some(TransportMode::BridgeObfs4),
+        TransportMode::BridgeObfs4 | TransportMode::BridgeWebTunnel => None,
+    }
+}
+
+/// Verhalten, wenn Tor-Verbindungen blockiert sind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// Nie wechseln.
+    Off,
+    /// Den Wechsel anbieten, aber erst nach Bestätigung ausführen.
+    Ask,
+    /// Selbständig auf eingebaute Brücken wechseln.
+    Auto,
+}
+
+impl FallbackPolicy {
+    /// Datenbank-Darstellung.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Liest die Datenbank-Darstellung.
+    ///
+    /// # Errors
+    /// Unbekannte Werte werden abgewiesen.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            _ => Err(SubrosaError::BridgeConfig("unknown fallback policy")),
+        }
+    }
+}
+
+impl NetworkConfig {
+    /// Eigene Brücken-Zeilen oder, wenn keine eingetragen sind, die eingebauten.
+    #[must_use]
+    pub fn effective_bridge_lines(&self) -> &[String] {
+        if self.bridge_lines.is_empty() {
+            builtin_bridge_lines(self.mode)
+        } else {
+            &self.bridge_lines
+        }
+    }
+}
+
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
@@ -513,7 +585,7 @@ pub fn build_arti_config(
     }
 
     if let Some(pt_name) = cfg.mode.pt_protocol_name() {
-        if cfg.bridge_lines.is_empty() {
+        if cfg.effective_bridge_lines().is_empty() {
             return Err(SubrosaError::BridgeConfig(
                 "at least one bridge line is required for bridge transport mode",
             ));
@@ -530,7 +602,7 @@ pub fn build_arti_config(
         builder
             .bridges()
             .enabled(BoolOrAuto::Explicit(true));
-        for line in &cfg.bridge_lines {
+        for line in cfg.effective_bridge_lines() {
             let bridge = parse_bridge_line(cfg.mode, line)?;
             builder.bridges().bridges().push(bridge);
         }
@@ -2063,6 +2135,36 @@ mod tests {
                 "unexpectedly accepted endpoint: {bad}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_bridges_parse_and_fallback_chain_ends() -> Result<()> {
+        for mode in [TransportMode::BridgeSnowflake, TransportMode::BridgeObfs4] {
+            let lines = builtin_bridge_lines(mode);
+            assert!(!lines.is_empty(), "{mode:?}");
+            for line in lines {
+                parse_bridge_line(mode, line)?;
+            }
+        }
+        assert_eq!(builtin_bridge_lines(TransportMode::BridgeWebTunnel).len(), 0);
+        assert_eq!(builtin_bridge_lines(TransportMode::Direct).len(), 0);
+        let cfg = NetworkConfig {
+            mode: TransportMode::BridgeSnowflake,
+            ..NetworkConfig::default()
+        };
+        assert_eq!(cfg.effective_bridge_lines().len(), 2);
+        let mut mode = TransportMode::Direct;
+        let mut chain = Vec::new();
+        while let Some(next) = next_fallback_mode(mode) {
+            chain.push(next);
+            mode = next;
+        }
+        assert_eq!(chain, [TransportMode::BridgeSnowflake, TransportMode::BridgeObfs4]);
+        for policy in [FallbackPolicy::Off, FallbackPolicy::Ask, FallbackPolicy::Auto] {
+            assert_eq!(FallbackPolicy::parse(policy.as_str())?, policy);
+        }
+        assert!(FallbackPolicy::parse("sometimes").is_err());
         Ok(())
     }
 

@@ -2005,6 +2005,7 @@ class _NetworkSettingsDialog extends StatefulWidget {
 
 class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
   String _mode = 'direct';
+  String _fallback = 'ask';
   final TextEditingController _bridgesCtrl = TextEditingController();
   final TextEditingController _ptPathCtrl = TextEditingController();
   bool _proxyEnabled = false;
@@ -2044,6 +2045,7 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
       }
       setState(() {
         _mode = s.transportMode;
+        _fallback = s.fallbackPolicy;
         _bridgesCtrl.text = s.bridgeLines.join('\n');
         _ptPathCtrl.text = s.ptBinaryPath ?? '';
         _proxyEnabled = s.proxyEnabled;
@@ -2098,6 +2100,7 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
             ? null
             : _proxyUserCtrl.text.trim(),
         hasProxyPassword: _hasExistingProxyPassword,
+        fallbackPolicy: _fallback,
       );
 
       final String? typedPass = _proxyPassCtrl.text.isEmpty
@@ -2176,6 +2179,40 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                               }
                             },
                     ),
+                    if (!isBridge) ...<Widget>[
+                      const SizedBox(height: 14),
+                      DropdownButtonFormField<String>(
+                        initialValue: _fallback,
+                        decoration: const InputDecoration(
+                          labelText: 'Wenn die Verbindung blockiert ist',
+                          helperText:
+                              'Wechselt auf eingebaute Brücken (erst Snowflake, dann obfs4).',
+                          helperMaxLines: 2,
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const <DropdownMenuItem<String>>[
+                          DropdownMenuItem<String>(
+                            value: 'ask',
+                            child: Text('Erst nachfragen (Standard)'),
+                          ),
+                          DropdownMenuItem<String>(
+                            value: 'auto',
+                            child: Text('Automatisch auf Brücken wechseln'),
+                          ),
+                          DropdownMenuItem<String>(
+                            value: 'off',
+                            child: Text('Nie wechseln'),
+                          ),
+                        ],
+                        onChanged: _saving
+                            ? null
+                            : (String? value) {
+                                if (value != null) {
+                                  setState(() => _fallback = value);
+                                }
+                              },
+                      ),
+                    ],
                     if (isBridge) ...<Widget>[
                       const SizedBox(height: 14),
                       TextField(
@@ -2183,10 +2220,12 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                         enabled: !_saving,
                         minLines: 3,
                         maxLines: 5,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: 'Brücken-Zeilen (eine pro Zeile)',
                           hintText: 'z. B. webtunnel ...',
-                          helperText: 'Brücken-Zeilen gibt es unter bridges.torproject.org',
+                          helperText: _mode == 'bridge_webtunnel'
+                              ? 'Brücken-Zeilen gibt es unter bridges.torproject.org'
+                              : 'Leer lassen für die eingebauten Brücken. Eigene Zeilen gibt es unter bridges.torproject.org',
                           helperMaxLines: 2,
                           border: OutlineInputBorder(),
                         ),

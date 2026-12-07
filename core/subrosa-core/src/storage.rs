@@ -549,6 +549,11 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         apply_sql_migration(&tx, 8, include_str!("../migrations/0008_file_transfers_v2.sql"), false)?;
         tx.commit()?;
     }
+    if !is_migration_applied(conn, 9)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 9, include_str!("../migrations/0009_network_fallback.sql"), false)?;
+        tx.commit()?;
+    }
     // Eine beim Beenden unterbrochene Vorbereitung wurde nie angeboten und ist wertlos.
     conn.execute("DELETE FROM file_transfers WHERE state = 'preparing'", [])?;
     Ok(())
