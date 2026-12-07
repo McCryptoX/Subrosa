@@ -333,6 +333,16 @@ pub enum InboundAction {
 /// Maximum UTF-8 byte length of a single user text message (16 KB).
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 
+/// Monotonic hybrid certificate sequence number: `(unix_ts_secs << 16)` floor combined with
+/// `prev_seq + 1`. Allows up to 65,535 rotations/sec while ensuring a later backup restore
+/// (`is_restore = true`, +1s floor) strictly dominates any post-backup outer key rotations.
+fn next_monotonic_cert_seq(prev_seq: u64, now_unix: i64, is_restore: bool) -> u64 {
+    let ts = u64::try_from(now_unix.max(1)).unwrap_or(1);
+    let effective_ts = if is_restore { ts.saturating_add(1) } else { ts };
+    let floor = effective_ts.saturating_mul(65_536);
+    prev_seq.saturating_add(1).max(floor)
+}
+
 /// Unlocked local Subrosa engine managing identity, MLS groups, backup/re-sync, and queue persistence.
 pub struct SubrosaEngine {
     storage: Storage,
@@ -406,6 +416,7 @@ impl SubrosaEngine {
         let pq_keys = PqTransportKeypair::from_device_seed(device_seed.expose_secret())?;
         let signing_key = DeviceSigningKey::from_device_seed(device_seed.expose_secret())?;
 
+        let init_seq = next_monotonic_cert_seq(0, now, false);
         let cert = DeviceCert::sign_new(
             &root_key,
             &device_id,
@@ -414,7 +425,7 @@ impl SubrosaEngine {
             &pq_keys.public_key().mlkem1024_ek,
             &initial_endpoint,
             now,
-            1,
+            init_seq,
             false,
         )?;
         let cert_bytes =
@@ -425,7 +436,7 @@ impl SubrosaEngine {
             display_name: display_name.to_owned(),
             root_signing_pubkey: root_key.verifying_key_bytes(),
             wrapped_root_seed: Some(wrapped_root_seed),
-            root_cert_sequence: 1,
+            root_cert_sequence: init_seq,
             wrapped_onion_seed: Some(wrapped_onion_seed),
             created_at: now,
         };
@@ -442,7 +453,7 @@ impl SubrosaEngine {
             keystore_backend: KeyStoreBackend::Argon2MasterPassword,
             key_wrapping_salt: salt.to_vec(),
             wrapped_device_seed,
-            device_cert_seq: 1,
+            device_cert_seq: init_seq,
             device_cert_bytes: Some(cert_bytes),
             created_at: now,
         };
@@ -1016,11 +1027,13 @@ impl SubrosaEngine {
         let ep = EndpointHandle::parse(&self.local_device.endpoint_handle)?;
         let root_key = self.unlock_root_key()?;
         let now = current_unix_ts();
-        let new_seq = self
-            .local_account
-            .root_cert_sequence
-            .max(self.local_device.device_cert_seq)
-            .saturating_add(1);
+        let new_seq = next_monotonic_cert_seq(
+            self.local_account
+                .root_cert_sequence
+                .max(self.local_device.device_cert_seq),
+            now,
+            false,
+        );
 
         let mut raw_dev_seed = [0u8; 32];
         rand::rng().fill_bytes(&mut raw_dev_seed);
@@ -2070,7 +2083,7 @@ impl SubrosaEngine {
 
         let now = current_unix_ts();
         let new_device_id = format!("dev-{}", Uuid::new_v4());
-        let new_seq = payload.root_cert_sequence.saturating_add(1);
+        let new_seq = next_monotonic_cert_seq(payload.root_cert_sequence, now, true);
 
         let wrapped_root = wrap_secret_bytes(
             &master_keys,
@@ -4005,11 +4018,12 @@ mod tests {
 
         assert_eq!(alice_restored.local_device.endpoint_handle, original_alice_onion);
         assert_ne!(alice_restored.local_device_id(), original_alice_dev_id);
-        assert_eq!(alice_restored.local_cert_sequence(), 2);
+        let restored_seq = alice_restored.local_cert_sequence();
+        assert!(restored_seq > 1);
         assert_eq!(alice_restored.get_conversation_trust_state(&conv_id)?, "verified");
         assert_eq!(alice_restored.storage().list_messages(&conv_id)?.len(), 1);
 
-        verify_silent_reconnect_and_messaging(&alice_restored, &bob, &conv_id, &code_a)
+        verify_silent_reconnect_and_messaging(&alice_restored, &bob, &conv_id, &code_a, restored_seq)
     }
 
     fn verify_silent_reconnect_and_messaging(
@@ -4017,6 +4031,7 @@ mod tests {
         bob: &SubrosaEngine,
         conv_id: &str,
         expected_code: &str,
+        expected_seq: u64,
     ) -> Result<()> {
         let reconnect_items = alice_restored.storage().list_due_outbound(i64::MAX)?;
         assert_eq!(reconnect_items.len(), 1);
@@ -4024,10 +4039,10 @@ mod tests {
         assert!(matches!(
             bob.process_incoming_wire_frame(&reconnect_items[0].padded_payload)?,
             InboundAction::ReconnectApplied {
-                new_sequence: 2,
+                new_sequence,
                 conversations_updated: 1,
                 ..
-            }
+            } if new_sequence == expected_seq
         ));
         assert_eq!(bob.get_conversation_trust_state(conv_id)?, "verified");
         assert!(bob
@@ -4036,14 +4051,14 @@ mod tests {
             .iter()
             .any(|m| m.delivery_status == "system_notice"));
 
-        // Replay of the same seq=2 cert must trigger CertSequenceConflict.
+        // Replay of the same cert sequence must trigger CertSequenceConflict.
         assert!(matches!(
             bob.process_incoming_wire_frame(&reconnect_items[0].padded_payload)?,
             InboundAction::CertSequenceConflict {
-                received_seq: 2,
-                known_seq: 2,
+                received_seq,
+                known_seq,
                 ..
-            }
+            } if received_seq == expected_seq && known_seq == expected_seq
         ));
 
         for item in bob.storage().list_due_outbound(i64::MAX)? {
@@ -4453,13 +4468,14 @@ mod tests {
         let _ = alice.queue_text_message(&conv_id, "Während Rotation unterwegs")?;
         let in_flight_frame = alice.storage().list_due_outbound(i64::MAX)?[0].clone();
 
-        // Bob rotates his outer ML-KEM-1024 + X25519 transport keypair (seq 1 -> 2).
+        // Bob rotates his outer ML-KEM-1024 + X25519 transport keypair (monotonically higher seq).
+        let old_seq = bob.local_device.device_cert_seq;
         let ks_b = Argon2idMasterPasswordProvider::new(
             SecretString::from("test-pass-12345".to_owned()),
             Argon2Params::fast_for_tests(),
         );
         let new_seq = bob.rotate_outer_transport_keys(&ks_b)?;
-        assert_eq!(new_seq, 2);
+        assert!(new_seq > old_seq);
 
         // Grace window allows the already-in-flight frame to still decrypt cleanly!
         let _ = bob.process_incoming_wire_frame(&in_flight_frame.padded_payload)?;
@@ -4473,14 +4489,14 @@ mod tests {
             now,
         )?;
 
-        // Bob delivers TransportKeyUpdate to Alice; Alice pins Bob's new PQ transport key (seq 2)
+        // Bob delivers TransportKeyUpdate to Alice; Alice pins Bob's new PQ transport key
         // while keeping `verified` trust intact!
         assert_eq!(deliver_due_frames(&bob, &[&alice])?, 1);
         let bob_contact = alice
             .storage()
             .get_contact(bob.local_account_id())?
             .ok_or_else(|| SubrosaError::Storage("missing bob contact".into()))?;
-        assert_eq!(bob_contact.last_device_cert_seq, 2);
+        assert_eq!(bob_contact.last_device_cert_seq, new_seq);
         assert_eq!(bob_contact.trust_state, "verified");
 
         // Once Bob clears his grace-window key, past captured outer frames (`pre_rot_frame`)
@@ -4758,6 +4774,75 @@ mod tests {
             "4-party Remove Commit (json={}B) outside 32-40 KB bucket: {}",
             remove_json.len(),
             remove_sealed.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_then_rotations_then_restore_succeeds_without_seq_conflict() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_restored = tempdir()?;
+        let (mut alice, ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+
+        let ks_a = Argon2idMasterPasswordProvider::new(
+            SecretString::from("test-pass-12345".to_owned()),
+            Argon2Params::fast_for_tests(),
+        );
+        // 1. Alice exports backup at seq0, then rotates outer keys 3 times (seq3 > seq0)
+        //    and delivers the latest cert to Bob.
+        let backup_pw = SecretString::from("backup-secret-12345".to_owned());
+        let backup_bytes =
+            alice.export_backup_bytes(&backup_pw, true, crate::backup::BackupKdfParams::fast_for_tests())?;
+        let seq0 = alice.local_device.device_cert_seq;
+        let stale_cert = alice.current_or_sign_device_cert()?;
+        let _ = alice.rotate_outer_transport_keys(&ks_a)?;
+        let _ = alice.rotate_outer_transport_keys(&ks_a)?;
+        let seq3 = alice.rotate_outer_transport_keys(&ks_a)?;
+        assert!(seq3 >= seq0 + 3);
+        assert_eq!(deliver_due_frames(&alice, &[&bob])?, 3);
+        let bob_pinned = bob
+            .storage()
+            .get_contact(alice.local_account_id())?
+            .ok_or_else(|| SubrosaError::Storage("missing alice contact".into()))?;
+        assert_eq!(bob_pinned.last_device_cert_seq, seq3);
+
+        // 2. Replay of the older seq0 cert MUST be rejected by Bob as CertSequenceConflict.
+        let stale_env = WireEnvelope::TransportKeyUpdate {
+            version: 1,
+            sender_account_id: alice.local_account_id().to_owned(),
+            device_cert: stale_cert,
+        };
+        let stale_bytes = serde_json::to_vec(&stale_env)
+            .map_err(|_| SubrosaError::Serialization("stale cert env"))?;
+        let stale_frame = seal_pq_envelope(bob.pq_keys().public_key(), &stale_bytes)?;
+        assert!(matches!(
+            bob.process_incoming_wire_frame(&stale_frame)?,
+            InboundAction::CertSequenceConflict { .. }
+        ));
+
+        // 3. Alice loses device and restores from the older seq0 backup; hybrid monotonic seq
+        //    guarantees restore_seq > seq3 so Bob accepts Reconnect cleanly!
+        let restored = SubrosaEngine::restore_from_backup_bytes(
+            &dir_restored.path().join("subrosa.db"),
+            &dir_restored.path().join("keystore.salt"),
+            &ks_a,
+            &backup_bytes,
+            &backup_pw,
+            "Mac-Restored",
+        )?;
+        let _ = ep_a;
+        assert!(restored.local_device.device_cert_seq > seq3);
+        assert_eq!(deliver_due_frames(&restored, &[&bob])?, 1);
+        assert_eq!(deliver_due_frames(&bob, &[&restored])?, 1);
+        let _ = bob.queue_text_message(&conv_id, "Nach Post-Rotation-Restore")?;
+        assert_eq!(deliver_due_frames(&bob, &[&restored])?, 1);
+        let msgs = restored.storage().list_messages(&conv_id)?;
+        assert_eq!(
+            msgs.last().map(|m| m.body_text.as_str()),
+            Some("Nach Post-Rotation-Restore")
         );
         Ok(())
     }
