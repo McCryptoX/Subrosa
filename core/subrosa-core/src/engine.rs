@@ -1543,9 +1543,15 @@ impl SubrosaEngine {
     ) -> Result<(String, String, String)> {
         let now = current_unix_ts();
         let decoded = self.decode_and_verify_invite(invite, now)?;
+        let my_cert = self.current_or_sign_device_cert()?;
+        // Contact, group and queued frames are written together or not at all.
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         let peer_name = self.register_peer_from_invite(&decoded, custom_title, now)?;
 
-        let my_cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let (cred_with_key, signer, _) = self.own_key_package(&provider)?;
         let conversation_id = format!("conv-{}", Uuid::new_v4());
@@ -1581,6 +1587,10 @@ impl SubrosaEngine {
             &add_out.welcome_bytes,
             now,
         )?;
+        drop(provider);
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
 
         let safety_code =
             compute_verification_code(&self.local_account.root_signing_pubkey, &decoded.root_pk);
@@ -1616,13 +1626,19 @@ impl SubrosaEngine {
             decoded_list.push(decoded);
         }
 
+        let my_cert = self.current_or_sign_device_cert()?;
+        // Contact, group and queued frames are written together or not at all.
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         let mut registered_names = Vec::with_capacity(decoded_list.len());
         for decoded in &decoded_list {
             let name = self.register_peer_from_invite(decoded, None, now)?;
             registered_names.push(name);
         }
 
-        let my_cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let (cred_with_key, signer, _) = self.own_key_package(&provider)?;
         let conversation_id = format!("conv-{}", Uuid::new_v4());
@@ -1682,6 +1698,10 @@ impl SubrosaEngine {
             )?;
         }
 
+        drop(provider);
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         let total_members = u32::try_from(1 + decoded_list.len()).unwrap_or(u32::MAX);
         Ok((conversation_id, total_members))
     }
@@ -1720,8 +1740,14 @@ impl SubrosaEngine {
             .map(|m| m.device_id.clone())
             .collect();
 
-        let peer_name = self.register_peer_from_invite(&decoded, None, now)?;
         let my_cert = self.current_or_sign_device_cert()?;
+        // Contact, group and queued frames are written together or not at all.
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        let peer_name = self.register_peer_from_invite(&decoded, None, now)?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let mut group = MlsService::load_group(&provider, &conv.mls_group_id)?;
         let signer = Self::load_own_mls_signer(&provider, &group)?;
@@ -1786,6 +1812,10 @@ impl SubrosaEngine {
             "Neues Mitglied zur Gruppe hinzugefügt.",
             now,
         )?;
+        drop(provider);
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         Ok(peer_name)
     }
 

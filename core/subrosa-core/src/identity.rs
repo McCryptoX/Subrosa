@@ -59,6 +59,15 @@ pub struct RootIdentityKey {
     mldsa87: Box<MlDsaSigningKey<MlDsa87>>,
 }
 
+// Both key halves wipe their secret material on drop (`ed25519-dalek` and `ml-dsa` with their
+// `zeroize` features), so dropping a `RootIdentityKey` leaves no copy of the root seed behind.
+impl zeroize::ZeroizeOnDrop for RootIdentityKey {}
+const _: () = {
+    const fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<SigningKey>();
+    assert_zeroize_on_drop::<MlDsaSigningKey<MlDsa87>>();
+};
+
 impl fmt::Debug for RootIdentityKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RootIdentityKey([REDACTED])")

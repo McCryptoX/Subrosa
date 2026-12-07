@@ -28,7 +28,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, RwLock, mpsc, oneshot},
+    sync::{Mutex, RwLock, Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
 use tor_cell::relaycell::msg::Connected;
@@ -57,6 +57,13 @@ pub const SUBROSA_VIRTUAL_PORT: u16 = 8443;
 
 /// Maximum accepted wire payload size per frame (1 MiB, 256 x 4-KB blocks).
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
+
+/// Maximum inbound streams read and processed at the same time per listener.
+///
+/// Each stream may buffer up to [`MAX_WIRE_FRAME_BYTES`] and costs an ML-KEM decapsulation, so
+/// unbounded concurrency would let anyone who knows an endpoint exhaust memory and CPU.
+/// Further streams wait for a free slot.
+pub const MAX_CONCURRENT_INBOUND_STREAMS: usize = 32;
 
 const CONNECT_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const ACK_BYTE: u8 = 0x01;
@@ -1503,10 +1510,15 @@ where
     S: futures::Stream<Item = tor_hsservice::StreamRequest> + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_STREAMS));
         while let Some(stream_req) = stream_reqs.next().await {
+            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+                return;
+            };
             let tx = incoming_tx.clone();
             let tel = Arc::clone(&telemetry);
             tokio::spawn(async move {
+                let _permit = permit;
                 let Ok(mut stream) = stream_req.accept(Connected::new_empty()).await else {
                     return;
                 };
@@ -1539,10 +1551,15 @@ where
     S: futures::Stream<Item = tor_hsservice::StreamRequest> + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_STREAMS));
         while let Some(stream_req) = stream_reqs.next().await {
+            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+                return;
+            };
             let tx = incoming_tx.clone();
             let tel = Arc::clone(&telemetry);
             tokio::spawn(async move {
+                let _permit = permit;
                 let Ok(mut stream) = stream_req.accept(Connected::new_empty()).await else {
                     return;
                 };
