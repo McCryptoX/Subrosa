@@ -2135,6 +2135,11 @@ impl SubrosaEngine {
             created_at: now,
         };
 
+        // Restore all records atomically so a failure never leaves a half-initialized profile.
+        let transaction = storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         storage.upsert_local_account(&local_account)?;
         storage.upsert_local_device(&local_device)?;
         seed_default_network_settings(&storage, now)?;
@@ -2253,41 +2258,45 @@ impl SubrosaEngine {
             })?;
         }
 
-        // Generate a fresh MLS KeyPackage and enqueue authenticated Reconnect frames to every known contact device.
+        // Enqueue one authenticated Reconnect per (contact device, conversation). OpenMLS consumes a
+        // KeyPackage on its first Welcome, so every conversation needs its own fresh KeyPackage;
+        // one frame per conversation also keeps the Reconnect inside the baseline size bucket.
         let provider = SubrosaMlsProvider::new(storage.connection())?;
-        let (_, _, fresh_kp_bytes) =
-            MlsService::generate_identity_and_key_package(&provider, new_device_id.as_bytes())?;
-        let fresh_kp_b64 = URL_SAFE_NO_PAD.encode(&fresh_kp_bytes);
-
         for (acc_id, peer_dev) in active_peer_devices {
-            let conv_ids = convs_by_account.get(&acc_id).cloned().unwrap_or_default();
-            let Some(primary_conv_id) = conv_ids.first().cloned() else {
-                continue;
-            };
-            let reconnect = WireEnvelope::Reconnect {
-                version: 1,
-                sender_display_name: local_account.display_name.clone(),
-                device_cert: new_cert.clone(),
-                fresh_key_package_b64: fresh_kp_b64.clone(),
-                conversation_ids: conv_ids,
-            };
-            let wire = encode_wire(&reconnect)?;
-            let padded_frame = pack_jit_outbound_payload(&wire)?;
-            storage.enqueue_outbound(&OutboundQueueItem {
-                queue_id: format!("q-{}", Uuid::new_v4()),
-                conversation_id: primary_conv_id,
-                target_device_id: peer_dev.device_id,
-                related_message_id: None,
-                envelope_kind: "reconnect".into(),
-                padded_payload: padded_frame,
-                state: "pending".into(),
-                attempt_count: 0,
-                next_retry_at: now,
-                last_error_code: None,
-                created_at: now,
-                updated_at: now,
-            })?;
+            for conv_id in convs_by_account.get(&acc_id).into_iter().flatten() {
+                let (_, _, fresh_kp_bytes) = MlsService::generate_identity_and_key_package(
+                    &provider,
+                    new_device_id.as_bytes(),
+                )?;
+                let reconnect = WireEnvelope::Reconnect {
+                    version: 1,
+                    sender_display_name: local_account.display_name.clone(),
+                    device_cert: new_cert.clone(),
+                    fresh_key_package_b64: URL_SAFE_NO_PAD.encode(&fresh_kp_bytes),
+                    conversation_ids: vec![conv_id.clone()],
+                };
+                let wire = encode_wire(&reconnect)?;
+                let padded_frame = pack_jit_outbound_payload(&wire)?;
+                storage.enqueue_outbound(&OutboundQueueItem {
+                    queue_id: format!("q-{}", Uuid::new_v4()),
+                    conversation_id: conv_id.clone(),
+                    target_device_id: peer_dev.device_id.clone(),
+                    related_message_id: None,
+                    envelope_kind: "reconnect".into(),
+                    padded_payload: padded_frame,
+                    state: "pending".into(),
+                    attempt_count: 0,
+                    next_retry_at: now,
+                    last_error_code: None,
+                    created_at: now,
+                    updated_at: now,
+                })?;
+            }
         }
+        drop(provider);
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
 
         info!(device_id = %local_device.device_id, seq = new_seq, "restored encrypted backup");
         Ok(Self {
@@ -2743,11 +2752,45 @@ impl SubrosaEngine {
         sender_device_cert: &DeviceCert,
         now: i64,
     ) -> Result<InboundAction> {
-        if self.storage.get_conversation(conversation_id)?.is_none() {
-            return Err(SubrosaError::Storage(
-                "unknown conversation for resync".into(),
+        // A standalone Welcome is only legitimate as the answer to our own Reconnect after a
+        // backup restore. It must target a conversation that is still waiting for re-sync,
+        // come from a pinned contact that belongs to it, and carry the recorded MLS group.
+        let conv = self
+            .storage
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| SubrosaError::Storage("unknown conversation for resync".into()))?;
+        if conv.state != "recovering" {
+            return Err(SubrosaError::Mls(
+                "welcome rejected for an active conversation".into(),
             ));
         }
+        let sender = self
+            .storage
+            .get_contact(sender_account_id)?
+            .ok_or(SubrosaError::Crypto("welcome from unknown contact"))?;
+        if sender.root_signing_pubkey != sender_device_cert.extract_root_pubkey()? {
+            return Err(SubrosaError::Crypto("welcome sender root key mismatch"));
+        }
+        if !self
+            .storage
+            .list_active_members(conversation_id)?
+            .iter()
+            .any(|m| m.account_id == sender_account_id)
+        {
+            return Err(SubrosaError::Crypto("welcome sender is not a member"));
+        }
+        let claimed_group = URL_SAFE_NO_PAD
+            .decode(mls_group_id_b64)
+            .map_err(|_| SubrosaError::Serialization("invalid group id"))?;
+        if claimed_group != conv.mls_group_id {
+            return Err(SubrosaError::Mls("welcome group id mismatch".into()));
+        }
+
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         self.record_verified_device_cert(
             sender_account_id,
             sender_display_name.unwrap_or(sender_account_id),
@@ -2755,7 +2798,7 @@ impl SubrosaEngine {
             now,
         )?;
         self.apply_member_certs(member_certs, now)?;
-        self.handle_inbound_welcome(
+        let action = self.handle_inbound_welcome(
             provider,
             conversation_id,
             mls_group_id_b64,
@@ -2765,7 +2808,11 @@ impl SubrosaEngine {
             welcome_b64,
             true,
             now,
-        )
+        )?;
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        Ok(action)
     }
 
     fn collect_conversation_member_certs(
@@ -2903,7 +2950,15 @@ impl SubrosaEngine {
             .decode(welcome_b64)
             .map_err(|_| SubrosaError::Serialization("invalid welcome bytes"))?;
 
+        if !is_resync && self.storage.get_conversation(conversation_id)?.is_some() {
+            // An invitation always starts a new conversation; never merge it into an existing one.
+            return Err(SubrosaError::Serialization("conversation id already in use"));
+        }
+        // Callers run inside a transaction, so a rejected group is rolled back with the join.
         let group = MlsService::join_from_welcome(provider, &welcome_bytes)?;
+        if group.group_id().as_slice() != mls_group_id.as_slice() {
+            return Err(SubrosaError::Mls("welcome group id mismatch".into()));
+        }
         self.storage.upsert_conversation(&ConversationRecord {
             conversation_id: conversation_id.to_owned(),
             mls_group_id,
@@ -2919,8 +2974,22 @@ impl SubrosaEngine {
         })?;
 
         for (acc_id, dev_id) in member_devices {
-            let leaf_idx =
-                MlsService::find_member_leaf_index(&group, dev_id.as_bytes()).map(|l| l.u32());
+            // Route only to devices that are really in the joined group and whose recorded
+            // certificate (if any) belongs to the claimed account.
+            let Some(leaf_idx) =
+                MlsService::find_member_leaf_index(&group, dev_id.as_bytes()).map(|l| l.u32())
+            else {
+                continue;
+            };
+            if dev_id != self.local_device.device_id
+                && self
+                    .storage
+                    .get_contact_device(&dev_id)?
+                    .is_some_and(|dev| dev.account_id != acc_id)
+            {
+                continue;
+            }
+            let leaf_idx = Some(leaf_idx);
             self.storage
                 .upsert_conversation_member(&ConversationMemberRecord {
                     conversation_id: conversation_id.to_owned(),
@@ -2961,6 +3030,41 @@ impl SubrosaEngine {
 
         cert.verify(&root_pk)?;
 
+        let fresh_kp_bytes = URL_SAFE_NO_PAD
+            .decode(fresh_kp_b64)
+            .map_err(|_| SubrosaError::Serialization("invalid reconnect key package"))?;
+
+        // A restored device sends one Reconnect per conversation, all carrying the same
+        // certificate. Frames after the first therefore repeat the accepted sequence number and
+        // only re-key conversations the device has not joined yet.
+        if cert.sequence_number == contact.last_device_cert_seq
+            && self.is_current_contact_device_cert(&contact.account_id, cert)?
+        {
+            let transaction = self
+                .storage
+                .connection()
+                .unchecked_transaction()
+                .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+            let updated_count = self.apply_reconnect_to_conversations(
+                provider,
+                &contact.account_id,
+                cert,
+                &fresh_kp_bytes,
+                conversation_ids,
+                now,
+            )?;
+            transaction
+                .commit()
+                .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+            if updated_count > 0 {
+                return Ok(InboundAction::ReconnectApplied {
+                    contact_account_id: contact.account_id,
+                    new_sequence: cert.sequence_number,
+                    conversations_updated: updated_count,
+                });
+            }
+        }
+
         if cert.sequence_number <= contact.last_device_cert_seq {
             return Ok(InboundAction::CertSequenceConflict {
                 contact_account_id: contact.account_id,
@@ -2970,9 +3074,13 @@ impl SubrosaEngine {
         }
 
         let decoded = cert.decode_device_keys()?;
-        let fresh_kp_bytes = URL_SAFE_NO_PAD
-            .decode(fresh_kp_b64)
-            .map_err(|_| SubrosaError::Serialization("invalid reconnect key package"))?;
+        // Contact, device and MLS updates commit together. A failure leaves the sequence
+        // number untouched, so the unacknowledged frame can be retried.
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
 
         // Preserve `trust_state` (`verified` remains `verified`) and `local_alias`.
         self.storage.upsert_contact(&ContactRecord {
@@ -3010,6 +3118,9 @@ impl SubrosaEngine {
             conversation_ids,
             now,
         )?;
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
 
         Ok(InboundAction::ReconnectApplied {
             contact_account_id: contact.account_id,
@@ -3031,16 +3142,27 @@ impl SubrosaEngine {
         let mut updated = 0usize;
 
         for mut conv in all_convs {
-            let members = self.storage.list_active_members(&conv.conversation_id)?;
-            let old_devs: Vec<String> = members
-                .iter()
-                .filter(|m| m.account_id == contact_account_id && m.device_id != cert.device_id)
-                .map(|m| m.device_id.clone())
-                .collect();
-            let is_hinted = hinted_conv_ids.iter().any(|id| id == &conv.conversation_id);
-            if old_devs.is_empty() && !is_hinted {
+            // Each Reconnect carries a single-use KeyPackage for the conversations it names.
+            // Using it anywhere else would consume it before the intended Welcome.
+            if !hinted_conv_ids.iter().any(|id| id == &conv.conversation_id) {
                 continue;
             }
+            let members = self.storage.list_active_members(&conv.conversation_id)?;
+            if !members
+                .iter()
+                .any(|m| m.account_id == contact_account_id)
+            {
+                continue;
+            }
+            if members.iter().any(|m| m.device_id == cert.device_id) {
+                // Already re-keyed by an earlier (or replayed) Reconnect.
+                continue;
+            }
+            let old_devs: Vec<String> = members
+                .iter()
+                .filter(|m| m.account_id == contact_account_id)
+                .map(|m| m.device_id.clone())
+                .collect();
 
             let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
             let signer = self.load_own_mls_signer(provider, &group)?;
@@ -3115,6 +3237,19 @@ impl SubrosaEngine {
         Ok(updated)
     }
 
+    fn is_current_contact_device_cert(&self, account_id: &str, cert: &DeviceCert) -> Result<bool> {
+        let Some(device) = self.storage.get_contact_device(&cert.device_id)? else {
+            return Ok(false);
+        };
+        Ok(device.account_id == account_id
+            && device.status == "active"
+            && device
+                .device_cert_bytes
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<DeviceCert>(bytes).ok())
+                .is_some_and(|stored| &stored == cert))
+    }
+
     fn insert_system_notice(&self, conversation_id: &str, body_text: &str, now: i64) -> Result<()> {
         let existing_msgs = self.storage.list_messages(conversation_id)?;
         let lamport_clock = existing_msgs
@@ -3156,21 +3291,50 @@ impl SubrosaEngine {
         let commit_bytes = URL_SAFE_NO_PAD
             .decode(commit_b64)
             .map_err(|_| SubrosaError::Serialization("invalid commit bytes"))?;
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
         let leaves_before = group.members().count();
+        let identities_before: BTreeSet<Vec<u8>> = group
+            .members()
+            .map(|m| m.credential.serialized_content().to_vec())
+            .collect();
         match MlsService::process_incoming(provider, &mut group, &commit_bytes)? {
             ProcessedMlsEvent::CommitApplied {
                 new_epoch,
                 epoch_authenticator,
             } => {
                 let leaves_after = group.members().count();
-                let membership_changed = !member_devices.is_empty() || leaves_before != leaves_after;
+                // Only routing entries for leaves this commit actually added are trusted, each
+                // backed by a signed certificate for the same account and device.
+                let added: Vec<&MemberCertEntry> = member_devices
+                    .iter()
+                    .filter(|(_, dev_id)| {
+                        !identities_before.contains(dev_id.as_bytes())
+                            && MlsService::find_member_leaf_index(&group, dev_id.as_bytes())
+                                .is_some()
+                    })
+                    .filter_map(|(acc_id, dev_id)| {
+                        member_certs.iter().find(|entry| {
+                            &entry.account_id == acc_id && &entry.device_cert.device_id == dev_id
+                        })
+                    })
+                    .collect();
+                let membership_changed = !added.is_empty() || leaves_before != leaves_after;
                 if membership_changed {
                     self.storage
                         .pause_queued_messages_for_membership_change(conversation_id)?;
                 }
-                self.apply_member_certs(member_certs, now)?;
-                for (acc_id, dev_id) in member_devices {
+                let added_certs: Vec<MemberCertEntry> = added.iter().copied().cloned().collect();
+                self.apply_member_certs(&added_certs, now)?;
+                let added_devices: Vec<(String, String)> = added_certs
+                    .iter()
+                    .map(|entry| (entry.account_id.clone(), entry.device_cert.device_id.clone()))
+                    .collect();
+                for (acc_id, dev_id) in &added_devices {
                     let leaf_idx = MlsService::find_member_leaf_index(&group, dev_id.as_bytes())
                         .map(|l| l.u32());
                     self.storage
@@ -3185,10 +3349,16 @@ impl SubrosaEngine {
                             updated_at: now,
                         })?;
                 }
-                if !member_devices.is_empty() {
+                if !added_devices.is_empty() {
                     self.insert_system_notice(
                         conversation_id,
                         "Neues Mitglied zur Gruppe hinzugefügt.",
+                        now,
+                    )?;
+                } else if leaves_before != leaves_after {
+                    self.insert_system_notice(
+                        conversation_id,
+                        "Die Gruppenmitglieder haben sich geändert.",
                         now,
                     )?;
                 }
@@ -3196,6 +3366,9 @@ impl SubrosaEngine {
                 conv.epoch_authenticator = Some(epoch_authenticator);
                 conv.updated_at = now;
                 self.storage.upsert_conversation(&conv)?;
+                transaction
+                    .commit()
+                    .map_err(|err| SubrosaError::Storage(err.to_string()))?;
                 Ok(InboundAction::EpochAdvanced {
                     conversation_id: conversation_id.to_owned(),
                     new_epoch,
@@ -4802,6 +4975,114 @@ mod tests {
                 .map(|m| m.body_text.as_str()),
             Some("JIT sealed after Alice rotated")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_cannot_inject_contacts_or_members_into_an_active_conversation() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_m = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (mut mallory, _) = init_test_engine(dir_m.path(), "Mallory", 'm')?;
+        let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+        let title_before = alice.storage().get_conversation(&conv_id)?.and_then(|c| c.title);
+
+        let bob_cert = bob.current_or_sign_device_cert()?;
+        let mallory_cert = mallory.current_or_sign_device_cert()?;
+        let conv = alice
+            .storage()
+            .get_conversation(&conv_id)?
+            .ok_or_else(|| SubrosaError::Storage("missing conversation".into()))?;
+        let forged = WireEnvelope::Welcome {
+            conversation_id: conv_id.clone(),
+            mls_group_id_b64: URL_SAFE_NO_PAD.encode(&conv.mls_group_id),
+            ui_kind: "group".into(),
+            title: Some("Übernommen".into()),
+            sender_account_id: bob.local_account_id().to_owned(),
+            sender_display_name: Some("Bob".into()),
+            member_devices: vec![(
+                mallory.local_account_id().to_owned(),
+                mallory.local_device_id().to_owned(),
+            )],
+            member_certs: vec![MemberCertEntry {
+                account_id: mallory.local_account_id().to_owned(),
+                display_name: "Mallory".into(),
+                device_cert: mallory_cert,
+            }],
+            welcome_b64: URL_SAFE_NO_PAD.encode([0u8; 64]),
+            sender_device_cert: bob_cert,
+        };
+        let frame = seal_pq_envelope(alice.pq_keys().public_key(), &encode_wire(&forged)?)?;
+        assert!(alice.process_incoming_wire_frame(&frame).is_err());
+
+        assert!(alice.storage().get_contact(mallory.local_account_id())?.is_none());
+        assert!(alice
+            .storage()
+            .list_active_members(&conv_id)?
+            .iter()
+            .all(|m| m.account_id != mallory.local_account_id()));
+        assert_eq!(
+            alice.storage().get_conversation(&conv_id)?.and_then(|c| c.title),
+            title_before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_resyncs_every_conversation_with_the_same_contact() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (conv_1, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+        let (conv_2, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+        assert_ne!(conv_1, conv_2);
+
+        let backup_pass = SecretString::from("offline-backup-pass-987".to_owned());
+        let backup =
+            alice.export_backup_bytes(&backup_pass, false, BackupKdfParams::fast_for_tests())?;
+        drop(alice);
+
+        let dir_a_new = tempdir()?;
+        let ks_new = Argon2idMasterPasswordProvider::new(
+            SecretString::from("new-device-pw-456".to_owned()),
+            Argon2Params::fast_for_tests(),
+        );
+        let restored = SubrosaEngine::restore_from_backup_bytes(
+            &dir_a_new.path().join("subrosa.db"),
+            &dir_a_new.path().join("keystore.salt"),
+            &ks_new,
+            &backup,
+            &backup_pass,
+            "Mac-A2",
+        )?;
+
+        // One Reconnect (with its own KeyPackage) per conversation, one Welcome back for each.
+        assert_eq!(deliver_due_frames(&restored, &[&bob])?, 2);
+        assert_eq!(deliver_due_frames(&bob, &[&restored])?, 2);
+        for conv in [&conv_1, &conv_2] {
+            assert_eq!(
+                restored
+                    .storage()
+                    .get_conversation(conv)?
+                    .map(|c| c.state),
+                Some("active".to_owned())
+            );
+        }
+        for conv in [&conv_1, &conv_2] {
+            let text = format!("Nach Restore in {conv}");
+            restored.queue_text_message(conv, &text)?;
+            deliver_due_frames(&restored, &[&bob])?;
+            assert!(
+                bob.storage()
+                    .list_messages(conv)?
+                    .iter()
+                    .any(|m| m.body_text == text),
+                "conversation {conv} was not re-synchronised"
+            );
+        }
         Ok(())
     }
 }

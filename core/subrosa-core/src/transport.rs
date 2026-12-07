@@ -1622,11 +1622,13 @@ async fn read_padded_frame<S>(stream: &mut S) -> Option<Vec<u8>>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
+    // Both the timeout and the I/O result must succeed; a short read must never yield a
+    // zero-filled or partially filled frame.
     let mut len_buf = [0u8; 4];
-    if tokio::time::timeout(CONNECT_AND_WRITE_TIMEOUT, stream.read_exact(&mut len_buf))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(CONNECT_AND_WRITE_TIMEOUT, stream.read_exact(&mut len_buf)).await,
+        Ok(Ok(_))
+    ) {
         return None;
     }
     let frame_len = u32::from_be_bytes(len_buf) as usize;
@@ -1636,10 +1638,10 @@ where
         return None;
     }
     let mut frame = vec![0u8; frame_len];
-    if tokio::time::timeout(CONNECT_AND_WRITE_TIMEOUT, stream.read_exact(&mut frame))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(CONNECT_AND_WRITE_TIMEOUT, stream.read_exact(&mut frame)).await,
+        Ok(Ok(_))
+    ) {
         return None;
     }
     Some(frame)
@@ -1652,6 +1654,23 @@ mod tests {
     use super::*;
 
     const SAMPLE_ONION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+
+    #[tokio::test]
+    async fn read_padded_frame_rejects_truncated_streams() {
+        let mut header_only: &[u8] = &4096u32.to_be_bytes();
+        assert!(read_padded_frame(&mut header_only).await.is_none());
+
+        let mut truncated = 4096u32.to_be_bytes().to_vec();
+        truncated.extend_from_slice(&[0xAB; 100]);
+        assert!(read_padded_frame(&mut truncated.as_slice()).await.is_none());
+
+        let mut complete = 4096u32.to_be_bytes().to_vec();
+        complete.extend_from_slice(&[0xCD; 4096]);
+        assert_eq!(
+            read_padded_frame(&mut complete.as_slice()).await,
+            Some(vec![0xCD; 4096])
+        );
+    }
 
     #[test]
     fn endpoint_handle_rejects_clearnet_and_redacts_debug() -> Result<()> {

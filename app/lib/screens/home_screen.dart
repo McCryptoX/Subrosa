@@ -236,7 +236,9 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedConversationId = added.conversationId;
       _bannerMessage =
-          'Chat mit ${added.contactName} gestartet (Sicherheits-Code: ${added.safetyCode}).';
+          'Chat mit ${added.contactName} gestartet. Vergleicht den Sicherheits-Code '
+          '${added.safetyCode} über einen zweiten Kanal (persönlich oder per Anruf), '
+          'bevor ihr den Kontakt als verifiziert markiert.';
     });
     await _refreshAll();
   }
@@ -557,7 +559,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildSidebarHeader(ColorScheme scheme) {
+    // "Online" alone would overstate reachability: contacts can only deliver to this device
+    // once the chat address is published, so the badge reflects that state honestly.
+    final String reach = _status.reachabilityState;
     final (String label, Color bg, Color fg) = switch (_status.networkState) {
+      'online' when reach == 'degraded_retry' => (
+          'Eingeschränkt',
+          const Color(0xFF4A3A12),
+          const Color(0xFFFCD34D),
+        ),
+      'online' when reach == 'bootstrapping' => (
+          'Wird eingerichtet',
+          const Color(0xFF1E3556),
+          const Color(0xFF93C5FD),
+        ),
       'online' => (
           'Online',
           const Color(0xFF134E3A),
@@ -747,11 +762,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       ],
                     ),
                     Text(
-                      conversation.uiKind == 'group'
-                          ? 'Gruppe · ${conversation.memberCount} Mitglieder · Epoche ${conversation.currentEpoch}'
-                              '${conversation.state == 'fork_detected' ? ' · Gruppenstatus wird abgeglichen…' : ''}'
-                          : 'Direktchat · Epoche ${conversation.currentEpoch}'
-                              '${conversation.state == 'fork_detected' ? ' · Gruppenstatus wird abgeglichen…' : ''}',
+                      '${conversation.uiKind == 'group' ? 'Gruppe · ${conversation.memberCount} Mitglieder' : 'Direktchat'}'
+                      '${isVerified ? ' · Verifiziert' : ' · Nicht verifiziert'}'
+                      ' · Epoche ${conversation.currentEpoch}',
                       style: Theme.of(context)
                           .textTheme
                           .bodySmall
@@ -813,6 +826,26 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        if (conversation.state == 'fork_detected')
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: scheme.errorContainer,
+            child: Row(
+              children: <Widget>[
+                Icon(Icons.call_split, size: 16, color: scheme.onErrorContainer),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Der Verschlüsselungsstand dieses Chats weicht von der Gegenseite ab. '
+                    'Neue Nachrichten der anderen Teilnehmenden können derzeit nicht '
+                    'angenommen werden. Eine automatische Zusammenführung gibt es noch nicht.',
+                    style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (conversation.state == 'recovering')
           Container(
             width: double.infinity,
@@ -937,12 +970,16 @@ class _ConversationTile extends StatelessWidget {
         ],
       ),
       subtitle: Text(
-        conversation.uiKind == 'group'
-            ? 'Gruppe · ${conversation.memberCount} Mitgl. · Ep. ${conversation.currentEpoch}'
-                '${conversation.state == 'fork_detected' ? ' · Abgleich' : ''}'
-            : 'Ep. ${conversation.currentEpoch}'
-                '${conversation.state == 'fork_detected' ? ' · Abgleich' : ''}',
-        style: const TextStyle(fontSize: 12),
+        '${conversation.uiKind == 'group' ? 'Gruppe · ${conversation.memberCount} Mitglieder' : 'Direktchat'}'
+        '${switch (conversation.state) {
+          'fork_detected' => ' · Abweichung',
+          'recovering' => ' · Wird wiederhergestellt',
+          _ => verified ? '' : ' · Nicht verifiziert',
+        }}',
+        style: TextStyle(
+          fontSize: 12,
+          color: conversation.state == 'fork_detected' ? scheme.error : null,
+        ),
       ),
       onTap: onTap,
     );

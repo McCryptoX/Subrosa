@@ -90,6 +90,19 @@ pub fn compute_retry_delay_secs(attempt: u32, jitter_byte: u8) -> i64 {
     i64::try_from(base.saturating_add(jitter)).unwrap_or(300)
 }
 
+/// Returns whether an outbound item gives up after [`MAX_RETRY_ATTEMPTS`] transient failures.
+///
+/// User text messages fail visibly and can be retried from the UI, and invitation answers
+/// target an invite listener that may be gone for good. Protocol control frames (commits,
+/// welcomes, reconnects, key updates, read receipts) have no retry path in the UI: dropping
+/// one after a longer peer outage would leave MLS groups or outer transport keys permanently
+/// out of sync, so they keep retrying at the capped backoff interval until acknowledged or the
+/// target device is revoked.
+#[must_use]
+pub fn retry_budget_applies(envelope_kind: &str, related_message_id: Option<&String>) -> bool {
+    related_message_id.is_some() || envelope_kind == "invite_accept"
+}
+
 /// Prepared outbound frame paired with an already-validated target endpoint (or permanent failure reason).
 #[derive(Debug, Clone)]
 pub enum PreparedTarget {
@@ -261,7 +274,9 @@ pub fn finalize_outbound_batch(
             }
             OutboundAttemptResult::Transient(code) => {
                 let next_attempts = item.attempt_count + 1;
-                if next_attempts >= MAX_RETRY_ATTEMPTS {
+                if next_attempts >= MAX_RETRY_ATTEMPTS
+                    && retry_budget_applies(&item.envelope_kind, item.related_message_id.as_ref())
+                {
                     storage.update_outbound_state(
                         &item.queue_id,
                         "failed_permanent",
@@ -380,7 +395,9 @@ async fn deliver_single_queue_item(
         }
         Err(DeliveryError::Transient(code)) => {
             let next_attempts = item.attempt_count + 1;
-            if next_attempts >= MAX_RETRY_ATTEMPTS {
+            if next_attempts >= MAX_RETRY_ATTEMPTS
+                && retry_budget_applies(&item.envelope_kind, item.related_message_id.as_ref())
+            {
                 return fail_permanent(storage, item, code, now_unix, stats);
             }
             let jitter: u8 = rand::rng().random();
@@ -539,6 +556,65 @@ mod tests {
         assert_eq!(s2.acked, 1);
         let msgs = storage.list_messages("conv-1")?;
         assert_eq!(msgs[0].delivery_status, "delivered");
+        Ok(())
+    }
+
+    #[test]
+    fn control_frames_keep_retrying_after_long_outage() -> Result<()> {
+        let storage = seed_handshake_test_storage()?;
+        let base = OutboundQueueItem {
+            queue_id: "q-key-update".into(),
+            conversation_id: "conv-1".into(),
+            target_device_id: "dev-bob".into(),
+            related_message_id: None,
+            envelope_kind: "application".into(),
+            padded_payload: vec![0u8; 4096],
+            state: "in_flight".into(),
+            attempt_count: MAX_RETRY_ATTEMPTS - 1,
+            next_retry_at: 1,
+            last_error_code: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let text = OutboundQueueItem {
+            queue_id: "q-text".into(),
+            related_message_id: Some("msg-1".into()),
+            ..base.clone()
+        };
+        let invite_accept = OutboundQueueItem {
+            queue_id: "q-invite".into(),
+            envelope_kind: "invite_accept".into(),
+            ..base.clone()
+        };
+        for item in [&base, &text, &invite_accept] {
+            storage.enqueue_outbound(item)?;
+        }
+        let prepared = |item: &OutboundQueueItem| PreparedOutboundItem {
+            queue_id: item.queue_id.clone(),
+            target_device_id: item.target_device_id.clone(),
+            envelope_kind: item.envelope_kind.clone(),
+            related_message_id: item.related_message_id.clone(),
+            attempt_count: item.attempt_count,
+            padded_payload: item.padded_payload.clone(),
+            target: PreparedTarget::Invalid("unused"),
+        };
+        let outcomes: Vec<_> = [&base, &text, &invite_accept]
+            .into_iter()
+            .map(|item| {
+                (
+                    prepared(item),
+                    OutboundAttemptResult::Transient("transport_unreachable"),
+                )
+            })
+            .collect();
+        let stats = finalize_outbound_batch(&storage, &outcomes, 100)?;
+        assert_eq!(stats.retried, 1);
+        assert_eq!(stats.failed_permanent, 2);
+        let due = storage.list_due_outbound(i64::MAX)?;
+        assert_eq!(
+            due.iter().map(|i| i.queue_id.as_str()).collect::<Vec<_>>(),
+            vec!["q-key-update"]
+        );
         Ok(())
     }
 

@@ -10,12 +10,14 @@ use std::{
 
 use openmls::{
     credentials::{BasicCredential, CredentialWithKey},
-    group::{GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, StagedWelcome},
+    group::{
+        GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, StagedCommit, StagedWelcome,
+    },
     key_packages::{KeyPackage, KeyPackageBundle, KeyPackageIn},
     prelude::{
         Ciphersuite, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn,
         OpenMlsProvider, ProcessedMessageContent, ProtocolVersion,
-        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, SenderRatchetConfiguration,
+        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, Sender, SenderRatchetConfiguration,
     },
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -507,6 +509,10 @@ impl MlsService {
 
         let epoch = processed.epoch().as_u64();
         let sender_identity = processed.credential().serialized_content().to_vec();
+        let committer = match processed.sender() {
+            Sender::Member(leaf) => Some(*leaf),
+            _ => None,
+        };
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => {
@@ -517,6 +523,7 @@ impl MlsService {
                 })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                validate_commit_identities(group, &staged, committer)?;
                 group
                     .merge_staged_commit(provider, *staged)
                     .map_err(|e| SubrosaError::Mls(format!("merge_staged_commit failed: {e:?}")))?;
@@ -567,6 +574,71 @@ impl MlsService {
             .find(|m| m.credential.serialized_content() == identity_bytes)
             .map(|m| m.index)
     }
+}
+
+/// Rejects commits that would let one leaf claim another member's device identity.
+///
+/// Subrosa routes and attributes messages by the MLS credential identity (`device_id`).
+/// Without this check any member could add a second leaf, or rewrite its own leaf, under the
+/// identity of another member and then send messages that are attributed to that member.
+fn validate_commit_identities(
+    group: &MlsGroup,
+    staged: &StagedCommit,
+    committer: Option<LeafNodeIndex>,
+) -> Result<()> {
+    let current: BTreeMap<LeafNodeIndex, Vec<u8>> = group
+        .members()
+        .map(|m| (m.index, m.credential.serialized_content().to_vec()))
+        .collect();
+    let removed: BTreeSet<LeafNodeIndex> = staged
+        .remove_proposals()
+        .map(|p| p.remove_proposal().removed())
+        .collect();
+    let mut taken: BTreeSet<Vec<u8>> = current
+        .iter()
+        .filter(|(idx, _)| !removed.contains(idx))
+        .map(|(_, id)| id.clone())
+        .collect();
+
+    for add in staged.add_proposals() {
+        let identity = add
+            .add_proposal()
+            .key_package()
+            .leaf_node()
+            .credential()
+            .serialized_content()
+            .to_vec();
+        if !taken.insert(identity) {
+            return Err(SubrosaError::Mls(
+                "commit adds a duplicate member identity".into(),
+            ));
+        }
+    }
+
+    for update in staged.update_proposals() {
+        let Sender::Member(leaf) = update.sender() else {
+            return Err(SubrosaError::Mls("update proposal from non-member".into()));
+        };
+        let new_identity = update
+            .update_proposal()
+            .leaf_node()
+            .credential()
+            .serialized_content();
+        if current.get(leaf).map(Vec::as_slice) != Some(new_identity) {
+            return Err(SubrosaError::Mls("update changes member identity".into()));
+        }
+    }
+
+    if let Some(path_leaf) = staged.update_path_leaf_node() {
+        let new_identity = path_leaf.credential().serialized_content();
+        let unchanged = committer
+            .and_then(|leaf| current.get(&leaf))
+            .is_some_and(|id| id.as_slice() == new_identity);
+        if !unchanged {
+            return Err(SubrosaError::Mls("commit path changes member identity".into()));
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -910,6 +982,34 @@ mod tests {
             ProcessedMlsEvent::ApplicationMessage { .. }
         ));
         assert!(MlsService::process_incoming(&p_alice, &mut g_alice, &msg_bob_after_swap).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn commit_cannot_add_a_second_leaf_with_an_existing_member_identity() -> Result<()> {
+        let s_alice = test_storage(0x51)?;
+        let s_bob = test_storage(0x52)?;
+        let s_fake = test_storage(0x53)?;
+        let p_alice = SubrosaMlsProvider::new(s_alice.connection())?;
+        let p_bob = SubrosaMlsProvider::new(s_bob.connection())?;
+        let p_fake = SubrosaMlsProvider::new(s_fake.connection())?;
+
+        let (cred_a, sig_a, _) =
+            MlsService::generate_identity_and_key_package(&p_alice, b"dev-alice")?;
+        let (_, sig_b, kp_b) = MlsService::generate_identity_and_key_package(&p_bob, b"dev-bob")?;
+        // Bob controls a KeyPackage that claims Alice's device identity.
+        let (_, _, kp_fake_alice) =
+            MlsService::generate_identity_and_key_package(&p_fake, b"dev-alice")?;
+
+        let mut g_alice = MlsService::create_group(&p_alice, &sig_a, cred_a, b"conv-dup")?;
+        let add_b = MlsService::add_members(&p_alice, &mut g_alice, &sig_a, &[&kp_b])?;
+        let mut g_bob = MlsService::join_from_welcome(&p_bob, &add_b.welcome_bytes)?;
+
+        let rogue = MlsService::add_members(&p_bob, &mut g_bob, &sig_b, &[&kp_fake_alice])?;
+        let epoch_before = g_alice.epoch().as_u64();
+        assert!(MlsService::process_incoming(&p_alice, &mut g_alice, &rogue.commit_bytes).is_err());
+        assert_eq!(g_alice.epoch().as_u64(), epoch_before);
+        assert_eq!(g_alice.members().count(), 2);
         Ok(())
     }
 

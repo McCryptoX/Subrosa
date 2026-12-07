@@ -507,15 +507,36 @@ pub async fn restore_account_from_backup(
     ));
     let ks_for_restore = Arc::clone(&keystore);
     let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
-        let backup_bytes = std::fs::read(&backup_path)?;
-        SubrosaEngine::restore_from_backup_bytes(
-            &db_path,
-            &salt_path,
-            ks_for_restore.as_ref(),
-            &backup_bytes,
-            &SecretString::from(backup_password),
-            &clean_label,
-        )
+        // Only files created by this attempt are removed on failure, so a retry starts clean
+        // and nothing that existed before is ever touched.
+        let created: Vec<PathBuf> = [
+            db_path.clone(),
+            salt_path.clone(),
+            db_path.with_extension("db-wal"),
+            db_path.with_extension("db-shm"),
+            db_path.with_extension("db-journal"),
+        ]
+        .into_iter()
+        .filter(|path| !path.exists())
+        .collect();
+        let restored = std::fs::read(&backup_path)
+            .map_err(SubrosaError::from)
+            .and_then(|backup_bytes| {
+                SubrosaEngine::restore_from_backup_bytes(
+                    &db_path,
+                    &salt_path,
+                    ks_for_restore.as_ref(),
+                    &backup_bytes,
+                    &SecretString::from(backup_password),
+                    &clean_label,
+                )
+            });
+        if restored.is_err() {
+            for path in &created {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        restored
     })
     .await
     .map_err(|_| "Interner Fehler beim Wiederherstellen des Backups.".to_owned())?
@@ -1221,7 +1242,12 @@ async fn resolve_invite_token_for_session(
     let resp_frame = transport
         .exchange_invite_frame(&invite_ep, &req_frame)
         .await
-        .map_err(sanitize_user_error)?;
+        .map_err(|err| match err {
+            // The invite listener only exists while the inviting app is online, so an
+            // unreachable invite address almost always means that device is offline.
+            SubrosaError::Transport(_) => INVITE_PEER_UNREACHABLE.to_owned(),
+            other => sanitize_user_error(other),
+        })?;
     SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral_pq, &resp_frame)
         .map_err(sanitize_user_error)
 }
@@ -1838,8 +1864,17 @@ fn validate_network_config(cfg: &NetworkConfig) -> Result<()> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
+const INVITE_PEER_UNREACHABLE: &str = "Die einladende Person ist gerade nicht erreichbar. \
+Einladungen lassen sich nur einlösen, solange ihre App geöffnet und verbunden ist. \
+Bitte später erneut versuchen – die Einladung bleibt bis zum Ablauf gültig.";
+
 fn sanitize_user_error(err: SubrosaError) -> String {
     match err {
+        SubrosaError::Crypto(msg) if msg.contains("root key mismatch") => {
+            "Sicherheitswarnung: Diese Einladung gibt sich als bekannter Kontakt aus, \
+             verwendet aber eine andere Identität. Der Vorgang wurde abgebrochen."
+                .into()
+        }
         SubrosaError::InvalidMasterPassword | SubrosaError::Keystore(_) => {
             "Entsperren fehlgeschlagen (falsches Passwort oder beschädigte Datei).".into()
         }
@@ -2253,5 +2288,11 @@ mod tests {
             "bootstrap failed: unable to build guard circuit".into(),
         ));
         assert!(boot_msg.contains("Bootstrap"));
+
+        let impostor = sanitize_user_error(SubrosaError::Crypto(
+            "root key mismatch for existing contact",
+        ));
+        assert!(impostor.starts_with("Sicherheitswarnung"));
+        assert!(!INVITE_PEER_UNREACHABLE.contains(".onion"));
     }
 }
