@@ -66,7 +66,7 @@ jobs:
 
       - name: Verify OpSec UI & Runner naming rules
         run: |
-          if grep -rniE '\b(tor|onion|crypto|secret|vault)\b' \
+          if grep -rniE --exclude=network_help.dart '\b(tor|onion|crypto|secret|vault)\b' \
             app/lib/main.dart \
             app/lib/rust_loader.dart \
             app/lib/desktop_shell.dart \

@@ -17,6 +17,7 @@ Danke für dein Interesse an **Subrosa**. Subrosa ist ein Post-Quanten-Messenger
    - `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`.
 4. **Neutrale Benennung in Oberfläche und App-Paket:**
    - Verwende `tor`, `onion`, `crypto`, `secret` oder `vault` niemals in sichtbaren Texten der Flutter-Oberfläche, im App-Namen, in Bundle-IDs oder in Swift-/Plist-Texten des macOS-Runners oder in den Dateien des Linux-Runners.
+   - Einzige Ausnahme sind die Erklärtexte in `app/lib/widgets/network_help.dart`. Sie erscheinen nur als kleine Hilfezeilen in den Netzwerkeinstellungen. Titel, Statusanzeigen, Fenstertitel und App-Name bleiben neutral.
 5. **Text und Dateien, keine Medien-Parser:**
    - Subrosa überträgt Textnachrichten und, im Direktchat, Dateien bis 100 MiB. Dateien bleiben für den Kern reine Bytes: keine Vorschau, kein automatisches Öffnen, keine Bild-, Audio- oder Video-Parser, keine Link-Vorschauen und keine WebViews.
 6. **Protokolländerungen:**
@@ -39,7 +40,7 @@ cd app
 flutter analyze
 flutter test
 cd ..
-grep -rniE '\b(tor|onion|crypto|secret|vault)\b' \
+grep -rniE --exclude=network_help.dart '\b(tor|onion|crypto|secret|vault)\b' \
   app/lib/main.dart \
   app/lib/rust_loader.dart \
   app/lib/desktop_shell.dart \

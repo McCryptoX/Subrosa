@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/api.dart' as api;
+import 'network_help.dart' as help;
 
 /// Shows a local estimate while setting a new passphrase.
 class PasswordStrengthBar extends StatefulWidget {
@@ -2151,6 +2152,8 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                       initialValue: _mode,
                       decoration: const InputDecoration(
                         labelText: 'Verbindungsmodus',
+                        helperText: help.modeHelp,
+                        helperMaxLines: 2,
                         border: OutlineInputBorder(),
                       ),
                       items: const <DropdownMenuItem<String>>[
@@ -2185,8 +2188,7 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                         initialValue: _fallback,
                         decoration: const InputDecoration(
                           labelText: 'Wenn die Verbindung blockiert ist',
-                          helperText:
-                              'Wechselt auf eingebaute Brücken (erst Snowflake, dann obfs4).',
+                          helperText: help.fallbackHelp,
                           helperMaxLines: 2,
                           border: OutlineInputBorder(),
                         ),
@@ -2224,8 +2226,8 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                           labelText: 'Brücken-Zeilen (eine pro Zeile)',
                           hintText: 'z. B. webtunnel ...',
                           helperText: _mode == 'bridge_webtunnel'
-                              ? 'Brücken-Zeilen gibt es unter bridges.torproject.org'
-                              : 'Leer lassen für die eingebauten Brücken. Eigene Zeilen gibt es unter bridges.torproject.org',
+                              ? help.webtunnelBridgeHelp
+                              : help.builtinBridgeHelp,
                           helperMaxLines: 2,
                           border: OutlineInputBorder(),
                         ),

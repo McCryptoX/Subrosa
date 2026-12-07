@@ -8,10 +8,14 @@ import 'package:subrosa_app/desktop_shell.dart';
 import 'package:subrosa_app/screens/unlock_screen.dart';
 import 'package:subrosa_app/widgets/connection_monitor_dialog.dart';
 import 'package:subrosa_app/widgets/dialogs.dart';
+import 'package:subrosa_app/widgets/network_help.dart';
 
 void _assertNoForbiddenOpsecTerms(WidgetTester tester) {
   final Iterable<Text> allTexts = tester.widgetList<Text>(find.byType(Text));
   for (final Text widget in allTexts) {
+    if (allowedNetworkHelpTexts.contains(widget.data)) {
+      continue;
+    }
     final String text = (widget.data ?? '').toLowerCase();
     expect(
       text.contains('tor'),
