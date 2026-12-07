@@ -23,6 +23,7 @@ const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_contact_device
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_message_receipts.sql");
 
 const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_delivery_and_invite_status.sql");
+const MIGRATION_0006_SQL: &str = include_str!("../migrations/0006_device_mls_signature_key.sql");
 
 /// Serde JSON codec for `openmls_sqlite_storage`.
 #[derive(Debug, Default)]
@@ -104,6 +105,8 @@ pub struct LocalDeviceRecord {
     pub device_cert_seq: u64,
     /// JSON-serialized signed `DeviceCert` bytes.
     pub device_cert_bytes: Option<Vec<u8>>,
+    /// Stable MLS (`ML-DSA-87`) signature public key of this device.
+    pub mls_signature_pubkey: Option<Vec<u8>>,
     /// Unix timestamp (seconds).
     pub created_at: i64,
 }
@@ -374,8 +377,14 @@ impl fmt::Debug for NetworkSettingsRecord {
             .field("proxy_scheme", &self.proxy_scheme)
             .field("proxy_host", &self.proxy_host)
             .field("proxy_port", &self.proxy_port)
-            .field("proxy_username", &self.proxy_username.as_ref().map(|_| "[REDACTED]"))
-            .field("proxy_password", &self.proxy_password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "proxy_username",
+                &self.proxy_username.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "proxy_password",
+                &self.proxy_password.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -498,6 +507,14 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         tx.commit()
             .map_err(|err| SubrosaError::Storage(err.to_string()))?;
     }
+    if !is_migration_applied(conn, 6)? {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        apply_sql_migration(&tx, 6, MIGRATION_0006_SQL, false)?;
+        tx.commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+    }
     Ok(())
 }
 
@@ -510,12 +527,7 @@ fn is_migration_applied(conn: &Connection, version: i64) -> Result<bool> {
     .map_err(|e| SubrosaError::Storage(e.to_string()))
 }
 
-fn apply_sql_migration(
-    conn: &Connection,
-    version: i64,
-    sql: &str,
-    disable_fk: bool,
-) -> Result<()> {
+fn apply_sql_migration(conn: &Connection, version: i64, sql: &str, disable_fk: bool) -> Result<()> {
     if disable_fk {
         conn.execute_batch("PRAGMA foreign_keys = OFF;")
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;
@@ -631,14 +643,18 @@ impl Storage {
                     device_id, account_id, device_label, signing_pubkey_ed25519,
                     transport_pubkey_x25519, transport_pubkey_mlkem1024, endpoint_handle,
                     keystore_backend, key_wrapping_salt, wrapped_device_seed,
-                    device_cert_seq, device_cert_bytes, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    device_cert_seq, device_cert_bytes, created_at, mls_signature_pubkey
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(device_id) DO UPDATE SET
                     device_label = excluded.device_label,
+                    signing_pubkey_ed25519 = excluded.signing_pubkey_ed25519,
+                    transport_pubkey_x25519 = excluded.transport_pubkey_x25519,
+                    transport_pubkey_mlkem1024 = excluded.transport_pubkey_mlkem1024,
                     endpoint_handle = excluded.endpoint_handle,
                     wrapped_device_seed = excluded.wrapped_device_seed,
                     device_cert_seq = excluded.device_cert_seq,
-                    device_cert_bytes = excluded.device_cert_bytes;",
+                    device_cert_bytes = excluded.device_cert_bytes,
+                    mls_signature_pubkey = excluded.mls_signature_pubkey;",
                 params![
                     rec.device_id,
                     rec.account_id,
@@ -653,6 +669,7 @@ impl Storage {
                     seq_i64,
                     rec.device_cert_bytes,
                     rec.created_at,
+                    rec.mls_signature_pubkey,
                 ],
             )
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;
@@ -670,7 +687,7 @@ impl Storage {
                 "SELECT device_id, account_id, device_label, signing_pubkey_ed25519,
                         transport_pubkey_x25519, transport_pubkey_mlkem1024, endpoint_handle,
                         keystore_backend, key_wrapping_salt, wrapped_device_seed,
-                        device_cert_seq, device_cert_bytes, created_at
+                        device_cert_seq, device_cert_bytes, created_at, mls_signature_pubkey
                  FROM local_device LIMIT 1;",
                 [],
                 |r| {
@@ -688,6 +705,7 @@ impl Storage {
                         r.get::<_, i64>(10)?,
                         r.get::<_, Option<Vec<u8>>>(11)?,
                         r.get::<_, i64>(12)?,
+                        r.get::<_, Option<Vec<u8>>>(13)?,
                     ))
                 },
             )
@@ -710,6 +728,7 @@ impl Storage {
                 device_cert_seq,
                 device_cert_bytes,
                 created_at,
+                mls_signature_pubkey,
             )) => Ok(Some(LocalDeviceRecord {
                 device_id,
                 account_id,
@@ -723,6 +742,7 @@ impl Storage {
                 wrapped_device_seed,
                 device_cert_seq: u64::try_from(device_cert_seq).unwrap_or(1),
                 device_cert_bytes,
+                mls_signature_pubkey,
                 created_at,
             })),
         }
@@ -902,10 +922,7 @@ impl Storage {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
-    pub fn find_contact_by_root_pubkey(
-        &self,
-        root_pubkey: &[u8],
-    ) -> Result<Option<ContactRecord>> {
+    pub fn find_contact_by_root_pubkey(&self, root_pubkey: &[u8]) -> Result<Option<ContactRecord>> {
         self.conn
             .query_row(
                 "SELECT account_id, display_name, local_alias, root_signing_pubkey,
@@ -1854,10 +1871,7 @@ impl Storage {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
-    pub fn pause_queued_messages_for_membership_change(
-        &self,
-        conversation_id: &str,
-    ) -> Result<()> {
+    pub fn pause_queued_messages_for_membership_change(&self, conversation_id: &str) -> Result<()> {
         self.conn
             .execute(
                 "UPDATE messages
@@ -2472,7 +2486,8 @@ mod tests {
         storage.insert_one_time_invite(&OneTimeInviteRecord {
             invite_id: "inv-1".into(),
             invite_secret_hash: secret_hash.clone(),
-            invite_endpoint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion".into(),
+            invite_endpoint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"
+                .into(),
             mls_key_package_bytes: vec![1, 2, 3],
             expires_at: 1_000,
             consumed_at: None,
@@ -2481,20 +2496,26 @@ mod tests {
         assert_eq!(storage.count_active_invites(500)?, 1);
 
         // Expired attempt returns None.
-        assert!(storage
-            .consume_one_time_invite_by_secret_hash(&secret_hash, 1_500)?
-            .is_none());
+        assert!(
+            storage
+                .consume_one_time_invite_by_secret_hash(&secret_hash, 1_500)?
+                .is_none()
+        );
 
         // First valid consumption succeeds.
-        assert!(storage
-            .consume_one_time_invite_by_secret_hash(&secret_hash, 500)?
-            .is_some());
+        assert!(
+            storage
+                .consume_one_time_invite_by_secret_hash(&secret_hash, 500)?
+                .is_some()
+        );
         assert_eq!(storage.count_active_invites(500)?, 0);
 
         // Replay must fail immediately.
-        assert!(storage
-            .consume_one_time_invite_by_secret_hash(&secret_hash, 501)?
-            .is_none());
+        assert!(
+            storage
+                .consume_one_time_invite_by_secret_hash(&secret_hash, 501)?
+                .is_none()
+        );
         Ok(())
     }
 }

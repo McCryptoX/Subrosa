@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use openmls::prelude::OpenMlsProvider;
+use openmls::prelude::CredentialWithKey;
 use openmls_basic_credential::SignatureKeyPair;
 use rand::Rng;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -36,8 +36,8 @@ use crate::{
         wrap_secret_bytes,
     },
     mls::{
-        ForkStatus, MlsService, ProcessedMlsEvent, SUBROSA_CIPHERSUITE, SubrosaMlsProvider,
-        detect_fork,
+        ForkStatus, MlsService, ProcessedMlsEvent, ProposedLeaf, SUBROSA_CIPHERSUITE,
+        SubrosaMlsProvider, detect_fork,
     },
     queue::{FrameSender, QueueBatchStats, prepare_payload, process_due_queue_items},
     storage::{
@@ -355,6 +355,13 @@ impl SubrosaEngine {
         let pq_keys = PqTransportKeypair::from_device_seed(device_seed.expose_secret())?;
         let signing_key = DeviceSigningKey::from_device_seed(device_seed.expose_secret())?;
 
+        let mls_signature_pubkey = {
+            let provider = SubrosaMlsProvider::new(storage.connection())?;
+            MlsService::create_device_signature_keypair(&provider)?
+                .public()
+                .to_vec()
+        };
+
         let init_seq = next_monotonic_cert_seq(0, now, false);
         let cert = DeviceCert::sign_new(
             &root_key,
@@ -362,6 +369,7 @@ impl SubrosaEngine {
             &signing_key.public_key_bytes(),
             &pq_keys.public_key().x25519_pk,
             &pq_keys.public_key().mlkem1024_ek,
+            &mls_signature_pubkey,
             &initial_endpoint,
             now,
             init_seq,
@@ -394,6 +402,7 @@ impl SubrosaEngine {
             wrapped_device_seed,
             device_cert_seq: init_seq,
             device_cert_bytes: Some(cert_bytes),
+            mls_signature_pubkey: Some(mls_signature_pubkey),
             created_at: now,
         };
 
@@ -457,6 +466,23 @@ impl SubrosaEngine {
             let root_key = RootIdentityKey::from_seed(seed.expose_secret())?;
             account.root_signing_pubkey = root_key.verifying_key_bytes();
             account_dirty = true;
+            device.device_cert_bytes = None;
+            device_dirty = true;
+        }
+
+        let has_mls_key = {
+            let provider = SubrosaMlsProvider::new(storage.connection())?;
+            device
+                .mls_signature_pubkey
+                .as_deref()
+                .is_some_and(|pk| MlsService::load_signature_keypair(&provider, pk).is_ok())
+        };
+        if !has_mls_key {
+            // Profiles created before DeviceCert v3 get their stable MLS key now; the
+            // certificate is re-signed below so it commits to that key.
+            let provider = SubrosaMlsProvider::new(storage.connection())?;
+            let pair = MlsService::create_device_signature_keypair(&provider)?;
+            device.mls_signature_pubkey = Some(pair.public().to_vec());
             device.device_cert_bytes = None;
             device_dirty = true;
         }
@@ -575,32 +601,88 @@ impl SubrosaEngine {
         RootIdentityKey::from_seed(seed.expose_secret())
     }
 
-    /// Returns the decoded local signed [`DeviceCert`], signing one lazily if upgrading from v1 schema.
+    /// Returns the local signed [`DeviceCert`], re-signing it when it is missing or outdated.
+    ///
+    /// A re-signed certificate always gets a higher sequence number, so peers never see two
+    /// different certificates with the same sequence.
     fn current_or_sign_device_cert(&mut self) -> Result<DeviceCert> {
+        let mls_pubkey = self.device_mls_signature_pubkey()?.to_vec();
         if let Some(ref bytes) = self.local_device.device_cert_bytes
             && let Ok(cert) = serde_json::from_slice::<DeviceCert>(bytes)
             && cert.device_endpoint_onion == self.local_device.endpoint_handle
+            && cert.binds_mls_signature_key(&mls_pubkey)
         {
             return Ok(cert);
         }
         let root_key = self.unlock_root_key()?;
         let ep = EndpointHandle::parse(&self.local_device.endpoint_handle)?;
+        let now = current_unix_ts();
+        let new_seq = next_monotonic_cert_seq(
+            self.local_account
+                .root_cert_sequence
+                .max(self.local_device.device_cert_seq),
+            now,
+            false,
+        );
         let cert = DeviceCert::sign_new(
             &root_key,
             &self.local_device.device_id,
             &self.local_device.signing_pubkey_ed25519,
             &self.local_device.transport_pubkey_x25519,
             &self.local_device.transport_pubkey_mlkem1024,
+            &mls_pubkey,
             &ep,
-            current_unix_ts(),
-            self.local_device.device_cert_seq,
+            now,
+            new_seq,
             false,
         )?;
+        drop(root_key);
         let bytes =
             serde_json::to_vec(&cert).map_err(|_| SubrosaError::Serialization("cert encode"))?;
-        self.local_device.device_cert_bytes = Some(bytes);
-        self.storage.upsert_local_device(&self.local_device)?;
+        let mut next_account = self.local_account.clone();
+        let mut next_device = self.local_device.clone();
+        next_account.root_cert_sequence = new_seq;
+        next_device.device_cert_seq = new_seq;
+        next_device.device_cert_bytes = Some(bytes);
+        let transaction = self
+            .storage
+            .connection()
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        self.storage.upsert_local_account(&next_account)?;
+        self.storage.upsert_local_device(&next_device)?;
+        transaction
+            .commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        self.local_account = next_account;
+        self.local_device = next_device;
         Ok(cert)
+    }
+
+    fn device_mls_signature_pubkey(&self) -> Result<&[u8]> {
+        self.local_device
+            .mls_signature_pubkey
+            .as_deref()
+            .ok_or_else(|| SubrosaError::Mls("missing device mls signature key".into()))
+    }
+
+    /// Loads this device's stable, certified MLS signature key pair.
+    fn device_mls_signer(&self, provider: &SubrosaMlsProvider<'_>) -> Result<SignatureKeyPair> {
+        MlsService::load_signature_keypair(provider, self.device_mls_signature_pubkey()?)
+    }
+
+    /// Builds a fresh `KeyPackage` for this device, signed with its certified MLS key.
+    fn own_key_package(
+        &self,
+        provider: &SubrosaMlsProvider<'_>,
+    ) -> Result<(CredentialWithKey, SignatureKeyPair, Vec<u8>)> {
+        let signer = self.device_mls_signer(provider)?;
+        let (cred, kp_bytes) = MlsService::generate_key_package(
+            provider,
+            self.local_device.device_id.as_bytes(),
+            &signer,
+        )?;
+        Ok((cred, signer, kp_bytes))
     }
 
     /// Updates and persists the device's live v3 `.onion` endpoint handle (re-signing `DeviceCert`).
@@ -673,7 +755,7 @@ impl SubrosaEngine {
         };
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let mut group = MlsService::load_group(&provider, &conv.mls_group_id)?;
-        let signer = self.load_own_mls_signer(&provider, &group)?;
+        let signer = Self::load_own_mls_signer(&provider, &group)?;
 
         let payload = ReadReceiptPayload {
             message_ids: unseen_ids.clone(),
@@ -766,7 +848,9 @@ impl SubrosaEngine {
             return Ok(());
         }
         let Some(account_id) = self.primary_remote_account_id(conversation_id)? else {
-            return Err(SubrosaError::Storage("no remote contact in conversation".into()));
+            return Err(SubrosaError::Storage(
+                "no remote contact in conversation".into(),
+            ));
         };
         self.storage
             .update_contact_local_alias(&account_id, clean, now)
@@ -778,7 +862,9 @@ impl SubrosaEngine {
     /// Returns [`SubrosaError`] on missing peer or storage failure.
     pub fn set_contact_verified(&self, conversation_id: &str, verified: bool) -> Result<()> {
         let Some(account_id) = self.primary_remote_account_id(conversation_id)? else {
-            return Err(SubrosaError::Storage("no remote contact in conversation".into()));
+            return Err(SubrosaError::Storage(
+                "no remote contact in conversation".into(),
+            ));
         };
         self.set_account_verified(&account_id, verified)
     }
@@ -871,7 +957,10 @@ impl SubrosaEngine {
         }
 
         self.storage.vacuum()?;
-        info!(conversation_id, "cleanly deleted conversation and reclaimed pages");
+        info!(
+            conversation_id,
+            "cleanly deleted conversation and reclaimed pages"
+        );
         Ok(())
     }
 
@@ -887,7 +976,10 @@ impl SubrosaEngine {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on database query failure.
-    pub fn compute_conversation_safety_code(&self, conversation_id: &str) -> Result<Option<String>> {
+    pub fn compute_conversation_safety_code(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>> {
         let Some(account_id) = self.primary_remote_account_id(conversation_id)? else {
             return Ok(None);
         };
@@ -1021,6 +1113,7 @@ impl SubrosaEngine {
         self.rotate_outer_transport_keys_at(keystore, current_unix_ts())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn rotate_outer_transport_keys_at(
         &mut self,
         keystore: &dyn KeyStoreProvider,
@@ -1038,8 +1131,11 @@ impl SubrosaEngine {
 
         let mut raw_dev_seed = [0u8; 32];
         rand::rng().fill_bytes(&mut raw_dev_seed);
-        let wrapped_dev_seed =
-            keystore.wrap_seed(&self.master_keys, &self.local_device.device_id, &raw_dev_seed)?;
+        let wrapped_dev_seed = keystore.wrap_seed(
+            &self.master_keys,
+            &self.local_device.device_id,
+            &raw_dev_seed,
+        )?;
         let new_device_seed = SecretBox::new(Box::new(raw_dev_seed));
         raw_dev_seed.zeroize();
 
@@ -1052,14 +1148,15 @@ impl SubrosaEngine {
             &new_signing_key.public_key_bytes(),
             &new_pq_keys.public_key().x25519_pk,
             &new_pq_keys.public_key().mlkem1024_ek,
+            self.device_mls_signature_pubkey()?,
             &ep,
             now,
             new_seq,
             false,
         )?;
         drop(root_key);
-        let cert_bytes =
-            serde_json::to_vec(&new_cert).map_err(|_| SubrosaError::Serialization("cert encode"))?;
+        let cert_bytes = serde_json::to_vec(&new_cert)
+            .map_err(|_| SubrosaError::Serialization("cert encode"))?;
 
         let mut next_account = self.local_account.clone();
         let mut next_device = self.local_device.clone();
@@ -1155,10 +1252,7 @@ impl SubrosaEngine {
     ) -> Result<(String, String, i64)> {
         self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
-        let (_, _, kp_bytes) = MlsService::generate_identity_and_key_package(
-            &provider,
-            self.local_device.device_id.as_bytes(),
-        )?;
+        let (_, _, kp_bytes) = self.own_key_package(&provider)?;
 
         let mut secret = [0u8; 32];
         rand::rng().fill_bytes(&mut secret);
@@ -1202,7 +1296,12 @@ impl SubrosaEngine {
     pub fn prepare_compact_invite_fetch(
         raw_token: &str,
         now_unix: i64,
-    ) -> Result<(CompactInviteToken, EndpointHandle, PqTransportKeypair, Vec<u8>)> {
+    ) -> Result<(
+        CompactInviteToken,
+        EndpointHandle,
+        PqTransportKeypair,
+        Vec<u8>,
+    )> {
         let compact = CompactInviteToken::decode_token(raw_token)?;
         if compact.exp < now_unix {
             return Err(SubrosaError::Serialization("invite_expired"));
@@ -1298,7 +1397,8 @@ impl SubrosaEngine {
         let Ok(reply_x_vec) = URL_SAFE_NO_PAD.decode(&req.reply_x25519_pk_b64) else {
             return Ok(InviteStreamReply::SilentDrop);
         };
-        let Ok(reply_x): std::result::Result<[u8; 32], _> = reply_x_vec.as_slice().try_into() else {
+        let Ok(reply_x): std::result::Result<[u8; 32], _> = reply_x_vec.as_slice().try_into()
+        else {
             return Ok(InviteStreamReply::SilentDrop);
         };
         if reply_ek.len() != 1568 {
@@ -1447,15 +1547,13 @@ impl SubrosaEngine {
 
         let my_cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
-        let (cred_with_key, signer, _) = MlsService::generate_identity_and_key_package(
-            &provider,
-            self.local_device.device_id.as_bytes(),
-        )?;
+        let (cred_with_key, signer, _) = self.own_key_package(&provider)?;
         let conversation_id = format!("conv-{}", Uuid::new_v4());
         let group_id_bytes = Uuid::new_v4().as_bytes().to_vec();
         let mut group =
             MlsService::create_group(&provider, &signer, cred_with_key, &group_id_bytes)?;
-        let add_out = MlsService::add_members(&provider, &mut group, &signer, &[&decoded.kp_bytes])?;
+        let add_out =
+            MlsService::add_members(&provider, &mut group, &signer, &[&decoded.kp_bytes])?;
 
         let peers = [(
             decoded.invite.account_id.as_str(),
@@ -1484,10 +1582,8 @@ impl SubrosaEngine {
             now,
         )?;
 
-        let safety_code = compute_verification_code(
-            &self.local_account.root_signing_pubkey,
-            &decoded.root_pk,
-        );
+        let safety_code =
+            compute_verification_code(&self.local_account.root_signing_pubkey, &decoded.root_pk);
         Ok((conversation_id, peer_name, safety_code))
     }
 
@@ -1528,10 +1624,7 @@ impl SubrosaEngine {
 
         let my_cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
-        let (cred_with_key, signer, _) = MlsService::generate_identity_and_key_package(
-            &provider,
-            self.local_device.device_id.as_bytes(),
-        )?;
+        let (cred_with_key, signer, _) = self.own_key_package(&provider)?;
         let conversation_id = format!("conv-{}", Uuid::new_v4());
         let group_id_bytes = Uuid::new_v4().as_bytes().to_vec();
         let mut group =
@@ -1631,7 +1724,7 @@ impl SubrosaEngine {
         let my_cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let mut group = MlsService::load_group(&provider, &conv.mls_group_id)?;
-        let signer = self.load_own_mls_signer(&provider, &group)?;
+        let signer = Self::load_own_mls_signer(&provider, &group)?;
         let add_out =
             MlsService::add_members(&provider, &mut group, &signer, &[&decoded.kp_bytes])?;
 
@@ -1768,6 +1861,16 @@ impl SubrosaEngine {
         let kp_bytes = URL_SAFE_NO_PAD
             .decode(&invite.mls_key_package_b64)
             .map_err(|_| SubrosaError::Serialization("invalid invite key package"))?;
+        let provider = SubrosaMlsProvider::new(self.storage.connection())?;
+        let kp_leaf = MlsService::key_package_leaf(&provider, &kp_bytes)?;
+        if !invite
+            .device_cert
+            .binds_mls_leaf(&kp_leaf.identity, &kp_leaf.signature_key)
+        {
+            return Err(SubrosaError::Crypto(
+                "invite key package is not bound to the device certificate",
+            ));
+        }
         Ok(DecodedInvite {
             invite,
             root_pk,
@@ -2094,19 +2197,26 @@ impl SubrosaEngine {
         let pq_keys = PqTransportKeypair::from_device_seed(device_seed.expose_secret())?;
         let signing_key = DeviceSigningKey::from_device_seed(device_seed.expose_secret())?;
 
+        let mls_signature_pubkey = {
+            let provider = SubrosaMlsProvider::new(storage.connection())?;
+            MlsService::create_device_signature_keypair(&provider)?
+                .public()
+                .to_vec()
+        };
         let new_cert = DeviceCert::sign_new(
             &root_key,
             &new_device_id,
             &signing_key.public_key_bytes(),
             &pq_keys.public_key().x25519_pk,
             &pq_keys.public_key().mlkem1024_ek,
+            &mls_signature_pubkey,
             &restored_endpoint,
             now,
             new_seq,
             true,
         )?;
-        let cert_bytes =
-            serde_json::to_vec(&new_cert).map_err(|_| SubrosaError::Serialization("cert encode"))?;
+        let cert_bytes = serde_json::to_vec(&new_cert)
+            .map_err(|_| SubrosaError::Serialization("cert encode"))?;
 
         let local_account = LocalAccountRecord {
             account_id: payload.account_id.clone(),
@@ -2132,6 +2242,7 @@ impl SubrosaEngine {
             wrapped_device_seed: wrapped_dev_seed,
             device_cert_seq: new_seq,
             device_cert_bytes: Some(cert_bytes),
+            mls_signature_pubkey: Some(mls_signature_pubkey.clone()),
             created_at: now,
         };
 
@@ -2160,27 +2271,28 @@ impl SubrosaEngine {
                 updated_at: now,
             })?;
             for d in &c.devices {
-                let rec = ContactDeviceRecord {
-                    device_id: d.device_id.clone(),
-                    account_id: c.account_id.clone(),
-                    signing_pubkey_ed25519: URL_SAFE_NO_PAD
-                        .decode(&d.signing_pubkey_ed25519_b64)
-                        .map_err(|_| SubrosaError::Serialization("invalid backup ed pk"))?,
-                    transport_pubkey_x25519: URL_SAFE_NO_PAD
-                        .decode(&d.transport_pubkey_x25519_b64)
-                        .map_err(|_| SubrosaError::Serialization("invalid backup x25519 pk"))?,
-                    transport_pubkey_mlkem1024: URL_SAFE_NO_PAD
-                        .decode(&d.transport_pubkey_mlkem1024_b64)
-                        .map_err(|_| SubrosaError::Serialization("invalid backup mlkem pk"))?,
-                    endpoint_handle: d.endpoint_handle.clone(),
-                    status: d.status.clone(),
-                    device_cert_bytes: d
-                        .device_cert_b64
-                        .as_deref()
-                        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok()),
-                    last_seen_at: None,
-                    added_at: now,
-                };
+                let rec =
+                    ContactDeviceRecord {
+                        device_id: d.device_id.clone(),
+                        account_id: c.account_id.clone(),
+                        signing_pubkey_ed25519: URL_SAFE_NO_PAD
+                            .decode(&d.signing_pubkey_ed25519_b64)
+                            .map_err(|_| SubrosaError::Serialization("invalid backup ed pk"))?,
+                        transport_pubkey_x25519: URL_SAFE_NO_PAD
+                            .decode(&d.transport_pubkey_x25519_b64)
+                            .map_err(|_| SubrosaError::Serialization("invalid backup x25519 pk"))?,
+                        transport_pubkey_mlkem1024: URL_SAFE_NO_PAD
+                            .decode(&d.transport_pubkey_mlkem1024_b64)
+                            .map_err(|_| SubrosaError::Serialization("invalid backup mlkem pk"))?,
+                        endpoint_handle: d.endpoint_handle.clone(),
+                        status: d.status.clone(),
+                        device_cert_bytes: d
+                            .device_cert_b64
+                            .as_deref()
+                            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok()),
+                        last_seen_at: None,
+                        added_at: now,
+                    };
                 storage.upsert_contact_device(&rec)?;
                 if rec.status == "active" {
                     active_peer_devices.push((c.account_id.clone(), rec));
@@ -2262,11 +2374,13 @@ impl SubrosaEngine {
         // KeyPackage on its first Welcome, so every conversation needs its own fresh KeyPackage;
         // one frame per conversation also keeps the Reconnect inside the baseline size bucket.
         let provider = SubrosaMlsProvider::new(storage.connection())?;
+        let restored_signer = MlsService::load_signature_keypair(&provider, &mls_signature_pubkey)?;
         for (acc_id, peer_dev) in active_peer_devices {
             for conv_id in convs_by_account.get(&acc_id).into_iter().flatten() {
-                let (_, _, fresh_kp_bytes) = MlsService::generate_identity_and_key_package(
+                let (_, fresh_kp_bytes) = MlsService::generate_key_package(
                     &provider,
                     new_device_id.as_bytes(),
+                    &restored_signer,
                 )?;
                 let reconnect = WireEnvelope::Reconnect {
                     version: 1,
@@ -2486,7 +2600,7 @@ impl SubrosaEngine {
             .ok_or_else(|| SubrosaError::Storage("conversation not found".into()))?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let mut group = MlsService::load_group(&provider, &conv.mls_group_id)?;
-        let signer = self.load_own_mls_signer(&provider, &group)?;
+        let signer = Self::load_own_mls_signer(&provider, &group)?;
 
         let now = current_unix_ts();
         let existing_msgs = self.storage.list_messages(conversation_id)?;
@@ -2506,12 +2620,8 @@ impl SubrosaEngine {
         };
         let mut inner_bytes = serde_json::to_vec(&inner_payload)
             .map_err(|_| SubrosaError::Serialization("mls inner payload encode"))?;
-        let mls_ct = MlsService::encrypt_application_message(
-            &provider,
-            &mut group,
-            &signer,
-            &inner_bytes,
-        )?;
+        let mls_ct =
+            MlsService::encrypt_application_message(&provider, &mut group, &signer, &inner_bytes)?;
         inner_bytes.zeroize();
         let current_epoch = group.epoch().as_u64();
 
@@ -2544,8 +2654,7 @@ impl SubrosaEngine {
             sender_account_id: self.local_account.account_id.clone(),
             sender_device_id: self.local_device.device_id.clone(),
             mls_epoch: Some(current_epoch),
-            epoch_authenticator_b64: URL_SAFE_NO_PAD
-                .encode(group.epoch_authenticator().as_slice()),
+            epoch_authenticator_b64: URL_SAFE_NO_PAD.encode(group.epoch_authenticator().as_slice()),
             mls_ciphertext_b64: URL_SAFE_NO_PAD.encode(mls_ct),
         };
         let envelope_wire = encode_wire(&envelope)?;
@@ -2586,21 +2695,16 @@ impl SubrosaEngine {
     }
 
     fn load_own_mls_signer(
-        &self,
         provider: &SubrosaMlsProvider<'_>,
         group: &openmls::prelude::MlsGroup,
     ) -> Result<SignatureKeyPair> {
-        let _ = self;
-        SignatureKeyPair::read(
-            provider.storage(),
-            group
-                .own_leaf()
-                .ok_or_else(|| SubrosaError::Mls("missing own leaf".into()))?
-                .signature_key()
-                .as_slice(),
-            SUBROSA_CIPHERSUITE.signature_algorithm(),
-        )
-        .ok_or_else(|| SubrosaError::Mls("missing local mls signature keypair".into()))
+        let own_key = group
+            .own_leaf()
+            .ok_or_else(|| SubrosaError::Mls("missing own leaf".into()))?
+            .signature_key()
+            .as_slice()
+            .to_vec();
+        MlsService::load_signature_keypair(provider, &own_key)
     }
 
     /// Processes an incoming 4-KB-aligned PQ-hybrid frame received over the main chat listener.
@@ -2715,7 +2819,12 @@ impl SubrosaEngine {
                 conversation_id,
                 mls_ciphertext_b64,
                 ..
-            } => self.handle_inbound_read_receipt(&provider, &conversation_id, &mls_ciphertext_b64, now),
+            } => self.handle_inbound_read_receipt(
+                &provider,
+                &conversation_id,
+                &mls_ciphertext_b64,
+                now,
+            ),
             WireEnvelope::Reconnect {
                 version: 1,
                 sender_display_name,
@@ -2879,6 +2988,16 @@ impl SubrosaEngine {
         let root_pk = cert.extract_root_pubkey()?;
         cert.verify(&root_pk)?;
         let decoded = cert.decode_device_keys()?;
+        if cert.device_id == self.local_device.device_id
+            || self
+                .storage
+                .get_contact_device(&cert.device_id)?
+                .is_some_and(|device| device.account_id != account_id)
+        {
+            return Err(SubrosaError::Crypto(
+                "device id belongs to another identity",
+            ));
+        }
         let existing = self.storage.get_contact(account_id)?;
         if let Some(ref c) = existing
             && c.root_signing_pubkey != root_pk
@@ -2952,12 +3071,23 @@ impl SubrosaEngine {
 
         if !is_resync && self.storage.get_conversation(conversation_id)?.is_some() {
             // An invitation always starts a new conversation; never merge it into an existing one.
-            return Err(SubrosaError::Serialization("conversation id already in use"));
+            return Err(SubrosaError::Serialization(
+                "conversation id already in use",
+            ));
         }
         // Callers run inside a transaction, so a rejected group is rolled back with the join.
         let group = MlsService::join_from_welcome(provider, &welcome_bytes)?;
         if group.group_id().as_slice() != mls_group_id.as_slice() {
             return Err(SubrosaError::Mls("welcome group id mismatch".into()));
+        }
+        // Every leaf must belong to the device its identity names. Certificates sent with the
+        // Welcome were recorded (and are rolled back with it) before this check.
+        for leaf in MlsService::member_leaves(&group) {
+            if !self.leaf_matches_stored_cert(&leaf)? {
+                return Err(SubrosaError::Crypto(
+                    "welcome member is not bound to a device certificate",
+                ));
+            }
         }
         self.storage.upsert_conversation(&ConversationRecord {
             conversation_id: conversation_id.to_owned(),
@@ -3009,7 +3139,9 @@ impl SubrosaEngine {
                 conversation_id.to_owned(),
             ))
         } else {
-            Ok(InboundAction::JoinedConversation(conversation_id.to_owned()))
+            Ok(InboundAction::JoinedConversation(
+                conversation_id.to_owned(),
+            ))
         }
     }
 
@@ -3033,6 +3165,12 @@ impl SubrosaEngine {
         let fresh_kp_bytes = URL_SAFE_NO_PAD
             .decode(fresh_kp_b64)
             .map_err(|_| SubrosaError::Serialization("invalid reconnect key package"))?;
+        let kp_leaf = MlsService::key_package_leaf(provider, &fresh_kp_bytes)?;
+        if !cert.binds_mls_leaf(&kp_leaf.identity, &kp_leaf.signature_key) {
+            return Err(SubrosaError::Crypto(
+                "reconnect key package is not bound to the device certificate",
+            ));
+        }
 
         // A restored device sends one Reconnect per conversation, all carrying the same
         // certificate. Frames after the first therefore repeat the accepted sequence number and
@@ -3148,10 +3286,7 @@ impl SubrosaEngine {
                 continue;
             }
             let members = self.storage.list_active_members(&conv.conversation_id)?;
-            if !members
-                .iter()
-                .any(|m| m.account_id == contact_account_id)
-            {
+            if !members.iter().any(|m| m.account_id == contact_account_id) {
                 continue;
             }
             if members.iter().any(|m| m.device_id == cert.device_id) {
@@ -3165,7 +3300,7 @@ impl SubrosaEngine {
                 .collect();
 
             let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
-            let signer = self.load_own_mls_signer(provider, &group)?;
+            let signer = Self::load_own_mls_signer(provider, &group)?;
             let mut remove_leaves = Vec::new();
             for old_dev in &old_devs {
                 if let Some(leaf) = MlsService::find_member_leaf_index(&group, old_dev.as_bytes()) {
@@ -3250,6 +3385,59 @@ impl SubrosaEngine {
                 .is_some_and(|stored| &stored == cert))
     }
 
+    /// Returns whether an MLS leaf is backed by a root-signed certificate for its device: this
+    /// device's own certificate, or the stored certificate of a contact device.
+    fn leaf_matches_stored_cert(&self, leaf: &ProposedLeaf) -> Result<bool> {
+        if leaf.identity == self.local_device.device_id.as_bytes() {
+            return Ok(self.device_mls_signature_pubkey()? == leaf.signature_key.as_slice());
+        }
+        let Ok(device_id) = std::str::from_utf8(&leaf.identity) else {
+            return Ok(false);
+        };
+        let Some(device) = self.storage.get_contact_device(device_id)? else {
+            return Ok(false);
+        };
+        Ok(device
+            .device_cert_bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<DeviceCert>(bytes).ok())
+            .is_some_and(|cert| cert.binds_mls_leaf(&leaf.identity, &leaf.signature_key)))
+    }
+
+    /// Returns whether a leaf added by a commit is backed by a stored certificate or by one
+    /// of the certificates sent along with the commit that would be accepted for its account.
+    fn added_leaf_is_certified(&self, leaf: &ProposedLeaf, offered: &[MemberCertEntry]) -> bool {
+        if self.leaf_matches_stored_cert(leaf).unwrap_or(false) {
+            return true;
+        }
+        offered.iter().any(|entry| {
+            let cert = &entry.device_cert;
+            if !cert.binds_mls_leaf(&leaf.identity, &leaf.signature_key)
+                || entry.account_id == self.local_account.account_id
+                || cert.device_id == self.local_device.device_id
+            {
+                return false;
+            }
+            let Ok(claimed_root) = cert.extract_root_pubkey() else {
+                return false;
+            };
+            if cert.verify(&claimed_root).is_err() {
+                return false;
+            }
+            let root_ok = match self.storage.get_contact(&entry.account_id) {
+                Ok(Some(contact)) => contact.root_signing_pubkey == claimed_root,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            let device_ok = match self.storage.get_contact_device(&cert.device_id) {
+                Ok(Some(device)) => device.account_id == entry.account_id,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            root_ok && device_ok
+        })
+    }
+
     fn insert_system_notice(&self, conversation_id: &str, body_text: &str, now: i64) -> Result<()> {
         let existing_msgs = self.storage.list_messages(conversation_id)?;
         let lamport_clock = existing_msgs
@@ -3302,7 +3490,8 @@ impl SubrosaEngine {
             .members()
             .map(|m| m.credential.serialized_content().to_vec())
             .collect();
-        match MlsService::process_incoming(provider, &mut group, &commit_bytes)? {
+        let authorize_add = |leaf: &ProposedLeaf| self.added_leaf_is_certified(leaf, member_certs);
+        match MlsService::process_incoming(provider, &mut group, &commit_bytes, &authorize_add)? {
             ProcessedMlsEvent::CommitApplied {
                 new_epoch,
                 epoch_authenticator,
@@ -3332,7 +3521,12 @@ impl SubrosaEngine {
                 self.apply_member_certs(&added_certs, now)?;
                 let added_devices: Vec<(String, String)> = added_certs
                     .iter()
-                    .map(|entry| (entry.account_id.clone(), entry.device_cert.device_id.clone()))
+                    .map(|entry| {
+                        (
+                            entry.account_id.clone(),
+                            entry.device_cert.device_id.clone(),
+                        )
+                    })
                     .collect();
                 for (acc_id, dev_id) in &added_devices {
                     let leaf_idx = MlsService::find_member_leaf_index(&group, dev_id.as_bytes())
@@ -3427,7 +3621,7 @@ impl SubrosaEngine {
         let mls_ct = URL_SAFE_NO_PAD
             .decode(mls_ciphertext_b64)
             .map_err(|_| SubrosaError::Serialization("invalid mls ciphertext"))?;
-        match MlsService::process_incoming(provider, &mut group, &mls_ct)? {
+        match MlsService::process_incoming(provider, &mut group, &mls_ct, &|_| false)? {
             ProcessedMlsEvent::ApplicationMessage {
                 plaintext,
                 epoch,
@@ -3508,7 +3702,9 @@ impl SubrosaEngine {
         let contact = self
             .storage
             .get_contact(sender_account_id)?
-            .ok_or(SubrosaError::Crypto("unknown contact on transport key update"))?;
+            .ok_or(SubrosaError::Crypto(
+                "unknown contact on transport key update",
+            ))?;
         if contact.root_signing_pubkey != root_pk {
             return Err(SubrosaError::Crypto(
                 "root identity mismatch on transport key update",
@@ -3580,7 +3776,7 @@ impl SubrosaEngine {
         let mls_ct = URL_SAFE_NO_PAD
             .decode(mls_ciphertext_b64)
             .map_err(|_| SubrosaError::Serialization("invalid receipt mls ciphertext"))?;
-        match MlsService::process_incoming(provider, &mut group, &mls_ct)? {
+        match MlsService::process_incoming(provider, &mut group, &mls_ct, &|_| false)? {
             ProcessedMlsEvent::ApplicationMessage { plaintext, .. } => {
                 let payload: ReadReceiptPayload = serde_json::from_slice(&plaintext)
                     .map_err(|_| SubrosaError::Serialization("invalid read receipt payload"))?;
@@ -3604,7 +3800,9 @@ impl SubrosaEngine {
                     count,
                 })
             }
-            _ => Err(SubrosaError::Mls("expected receipt application message".into())),
+            _ => Err(SubrosaError::Mls(
+                "expected receipt application message".into(),
+            )),
         }
     }
 
@@ -3671,21 +3869,22 @@ impl SubrosaEngine {
                 ),
                 None => (false, "http".into(), None, None, None, None),
             };
-        self.storage.upsert_network_settings(&NetworkSettingsRecord {
-            transport_mode: cfg.mode.as_str().to_owned(),
-            bridge_lines_json,
-            pt_binary_path: cfg
-                .pt_binary_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            proxy_enabled,
-            proxy_scheme,
-            proxy_host,
-            proxy_port,
-            proxy_username,
-            proxy_password,
-            updated_at: current_unix_ts(),
-        })
+        self.storage
+            .upsert_network_settings(&NetworkSettingsRecord {
+                transport_mode: cfg.mode.as_str().to_owned(),
+                bridge_lines_json,
+                pt_binary_path: cfg
+                    .pt_binary_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                proxy_enabled,
+                proxy_scheme,
+                proxy_host,
+                proxy_port,
+                proxy_username,
+                proxy_password,
+                updated_at: current_unix_ts(),
+            })
     }
 
     /// Accesses the internal unwrapped device seed strictly for cryptographic verification/tests.
@@ -3918,8 +4117,9 @@ mod tests {
         let dir_a = tempdir()?;
         let dir_b = tempdir()?;
         let ep_placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
-        let invite_ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae.onion")?;
+        let invite_ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae.onion",
+        )?;
 
         let ks_a = Argon2idMasterPasswordProvider::new(
             SecretString::from("alice-pass-123".to_owned()),
@@ -4018,8 +4218,9 @@ mod tests {
         let dir_a = tempdir()?;
         let dir_b = tempdir()?;
         let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
-        let invite_ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaf.onion")?;
+        let invite_ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaf.onion",
+        )?;
 
         let ks_a = Argon2idMasterPasswordProvider::new(
             SecretString::from("alice-pass-123".to_owned()),
@@ -4087,14 +4288,26 @@ mod tests {
             "Mac-A2",
         )?;
 
-        assert_eq!(alice_restored.local_device.endpoint_handle, original_alice_onion);
+        assert_eq!(
+            alice_restored.local_device.endpoint_handle,
+            original_alice_onion
+        );
         assert_ne!(alice_restored.local_device_id(), original_alice_dev_id);
         let restored_seq = alice_restored.local_cert_sequence();
         assert!(restored_seq > 1);
-        assert_eq!(alice_restored.get_conversation_trust_state(&conv_id)?, "verified");
+        assert_eq!(
+            alice_restored.get_conversation_trust_state(&conv_id)?,
+            "verified"
+        );
         assert_eq!(alice_restored.storage().list_messages(&conv_id)?.len(), 1);
 
-        verify_silent_reconnect_and_messaging(&alice_restored, &bob, &conv_id, &code_a, restored_seq)
+        verify_silent_reconnect_and_messaging(
+            &alice_restored,
+            &bob,
+            &conv_id,
+            &code_a,
+            restored_seq,
+        )
     }
 
     fn verify_silent_reconnect_and_messaging(
@@ -4117,11 +4330,12 @@ mod tests {
             } if new_sequence == expected_seq
         ));
         assert_eq!(bob.get_conversation_trust_state(conv_id)?, "verified");
-        assert!(bob
-            .storage()
-            .list_messages(conv_id)?
-            .iter()
-            .any(|m| m.delivery_status == "system_notice"));
+        assert!(
+            bob.storage()
+                .list_messages(conv_id)?
+                .iter()
+                .any(|m| m.delivery_status == "system_notice")
+        );
 
         // Replay of the same cert sequence must trigger CertSequenceConflict.
         assert!(matches!(
@@ -4163,11 +4377,12 @@ mod tests {
                 ));
             }
         }
-        assert!(bob
-            .storage()
-            .list_messages(conv_id)?
-            .iter()
-            .any(|m| m.body_text == "Nach Restore wieder da!"));
+        assert!(
+            bob.storage()
+                .list_messages(conv_id)?
+                .iter()
+                .any(|m| m.body_text == "Nach Restore wieder da!")
+        );
 
         let _m3 = bob.queue_text_message(conv_id, "Willkommen zurück, Alice!")?;
         for item in bob.storage().list_due_outbound(i64::MAX)? {
@@ -4177,11 +4392,13 @@ mod tests {
                 InboundAction::MessageReceived { .. }
             ));
         }
-        assert!(alice_restored
-            .storage()
-            .list_messages(conv_id)?
-            .iter()
-            .any(|m| m.body_text == "Willkommen zurück, Alice!"));
+        assert!(
+            alice_restored
+                .storage()
+                .list_messages(conv_id)?
+                .iter()
+                .any(|m| m.body_text == "Willkommen zurück, Alice!")
+        );
         Ok(())
     }
 
@@ -4189,10 +4406,12 @@ mod tests {
     fn fork_policy_pauses_messages_on_membership_change_and_allows_explicit_resend() -> Result<()> {
         let dir_a = tempdir()?;
         let dir_b = tempdir()?;
-        let ep_a =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion")?;
-        let ep_b =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion")?;
+        let ep_a = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion",
+        )?;
+        let ep_b = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion",
+        )?;
 
         let ks_a = Argon2idMasterPasswordProvider::new(
             SecretString::from("alice-pass-123".to_owned()),
@@ -4246,8 +4465,9 @@ mod tests {
         let dir = tempdir()?;
         let db_path = dir.path().join("subrosa.db");
         let salt_path = dir.path().join("keystore.salt");
-        let ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae.onion")?;
+        let ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae.onion",
+        )?;
         let ks = Argon2idMasterPasswordProvider::new(
             SecretString::from("legacy-pass-123".to_owned()),
             Argon2Params::fast_for_tests(),
@@ -4255,7 +4475,12 @@ mod tests {
 
         {
             let engine = SubrosaEngine::open_or_initialize(
-                &db_path, &salt_path, &ks, "LegacyUser", "MacBook", &ep,
+                &db_path,
+                &salt_path,
+                &ks,
+                "LegacyUser",
+                "MacBook",
+                &ep,
             )?;
             engine
                 .storage()
@@ -4268,7 +4493,12 @@ mod tests {
         }
 
         let mut upgraded = SubrosaEngine::open_or_initialize(
-            &db_path, &salt_path, &ks, "LegacyUser", "MacBook", &ep,
+            &db_path,
+            &salt_path,
+            &ks,
+            "LegacyUser",
+            "MacBook",
+            &ep,
         )?;
         assert!(upgraded.unwrap_onion_seed()?.is_none());
 
@@ -4286,7 +4516,8 @@ mod tests {
         name: &str,
         last_char: char,
     ) -> Result<(SubrosaEngine, EndpointHandle)> {
-        let ep_str = format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{last_char}.onion");
+        let ep_str =
+            format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{last_char}.onion");
         let ep = EndpointHandle::parse(&ep_str)?;
         let ks = Argon2idMasterPasswordProvider::new(
             SecretString::from("test-pass-12345".to_owned()),
@@ -4331,14 +4562,9 @@ mod tests {
                 item.target_device_id, item.envelope_kind
             );
             let now = current_unix_ts();
-            sender.storage().update_outbound_state(
-                &item.queue_id,
-                "acked",
-                1,
-                now,
-                None,
-                now,
-            )?;
+            sender
+                .storage()
+                .update_outbound_state(&item.queue_id, "acked", 1, now, None, now)?;
             if let Some(ref msg_id) = item.related_message_id {
                 sender.storage().mark_message_delivered(msg_id, now)?;
             }
@@ -4372,9 +4598,7 @@ mod tests {
         assert_eq!(alice.storage().count_pending_outbound()?, 0);
         assert!(alice.storage().get_contact(&bob_acc)?.is_none());
         assert_eq!(
-            alice
-                .storage()
-                .list_contact_devices_for_account(&bob_acc)?,
+            alice.storage().list_contact_devices_for_account(&bob_acc)?,
             Vec::new()
         );
         let provider = SubrosaMlsProvider::new(alice.storage().connection())?;
@@ -4385,11 +4609,7 @@ mod tests {
         let bob_due = bob.storage().list_due_outbound(i64::MAX)?;
         assert_eq!(bob_due.len(), 1);
         let bob_sealed = bob.seal_outbound_item_payload(&bob_due[0])?;
-        assert!(
-            alice
-                .process_incoming_wire_frame(&bob_sealed)
-                .is_err()
-        );
+        assert!(alice.process_incoming_wire_frame(&bob_sealed).is_err());
         Ok(())
     }
 
@@ -4536,7 +4756,8 @@ mod tests {
 
         // Capture a wire frame encrypted to Bob's initial outer transport keypair.
         let _ = alice.queue_text_message(&conv_id, "Vor Rotation")?;
-        let pre_rot_frame = alice.seal_outbound_item_payload(&alice.storage().list_due_outbound(i64::MAX)?[0])?;
+        let pre_rot_frame =
+            alice.seal_outbound_item_payload(&alice.storage().list_due_outbound(i64::MAX)?[0])?;
         assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
 
         // Also seal an in-flight frame to Bob's old key right before Bob rotates!
@@ -4666,14 +4887,18 @@ mod tests {
             SecretString::from("real-frame-sizes-pass-123".to_owned()),
             Argon2Params::fast_for_tests(),
         );
-        let ep_a =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2.onion")?;
-        let ep_b =
-            EndpointHandle::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.onion")?;
-        let ep_c =
-            EndpointHandle::parse("ccccccccccccccccccccccccccccccccccccccccccccccccccccccc2.onion")?;
-        let ep_inv =
-            EndpointHandle::parse("ddddddddddddddddddddddddddddddddddddddddddddddddddddddd2.onion")?;
+        let ep_a = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2.onion",
+        )?;
+        let ep_b = EndpointHandle::parse(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.onion",
+        )?;
+        let ep_c = EndpointHandle::parse(
+            "ccccccccccccccccccccccccccccccccccccccccccccccccccccccc2.onion",
+        )?;
+        let ep_inv = EndpointHandle::parse(
+            "ddddddddddddddddddddddddddddddddddddddddddddddddddddddd2.onion",
+        )?;
 
         let mut alice = SubrosaEngine::open_or_initialize(
             &dir.path().join("a.db"),
@@ -4834,7 +5059,7 @@ mod tests {
             .ok_or(SubrosaError::Storage("missing grp".into()))?;
         let provider = SubrosaMlsProvider::new(alice.storage().connection())?;
         let mut mls_group = MlsService::load_group(&provider, &grp.mls_group_id)?;
-        let signer = alice.load_own_mls_signer(&provider, &mls_group)?;
+        let signer = SubrosaEngine::load_own_mls_signer(&provider, &mls_group)?;
         let dave_leaf = mls_group
             .members()
             .last()
@@ -4876,8 +5101,11 @@ mod tests {
         // 1. Alice exports backup at seq0, then rotates outer keys 3 times (seq3 > seq0)
         //    and delivers the latest cert to Bob.
         let backup_pw = SecretString::from("backup-secret-12345".to_owned());
-        let backup_bytes =
-            alice.export_backup_bytes(&backup_pw, true, crate::backup::BackupKdfParams::fast_for_tests())?;
+        let backup_bytes = alice.export_backup_bytes(
+            &backup_pw,
+            true,
+            crate::backup::BackupKdfParams::fast_for_tests(),
+        )?;
         let seq0 = alice.local_device.device_cert_seq;
         let stale_cert = alice.current_or_sign_device_cert()?;
         let _ = alice.rotate_outer_transport_keys(&ks_a)?;
@@ -4929,7 +5157,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_queued_message_seals_jit_to_rotated_peer_key_without_persisted_grace_key() -> Result<()> {
+    fn offline_queued_message_seals_jit_to_rotated_peer_key_without_persisted_grace_key()
+    -> Result<()> {
         let dir_a = tempdir()?;
         let dir_b = tempdir()?;
         let (mut alice, _ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
@@ -4949,10 +5178,10 @@ mod tests {
         //    (simulating app lock / grace timeout: zero old key retained!).
         let t0 = alice.last_outer_rotation_at;
         assert!(!alice.maintain_outer_transport_keys(&ks_a, t0 + 100)?);
-        assert!(alice.maintain_outer_transport_keys(
-            &ks_a,
-            t0 + OUTER_KEY_ROTATION_INTERVAL_SECS + 1
-        )?);
+        assert!(
+            alice
+                .maintain_outer_transport_keys(&ks_a, t0 + OUTER_KEY_ROTATION_INTERVAL_SECS + 1)?
+        );
         assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
         // Grace expires cleanly via maintain_outer_transport_keys without throwing errors.
         assert!(!alice.maintain_outer_transport_keys(
@@ -4987,7 +5216,10 @@ mod tests {
         let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
         let (mut mallory, _) = init_test_engine(dir_m.path(), "Mallory", 'm')?;
         let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
-        let title_before = alice.storage().get_conversation(&conv_id)?.and_then(|c| c.title);
+        let title_before = alice
+            .storage()
+            .get_conversation(&conv_id)?
+            .and_then(|c| c.title);
 
         let bob_cert = bob.current_or_sign_device_cert()?;
         let mallory_cert = mallory.current_or_sign_device_cert()?;
@@ -5017,14 +5249,24 @@ mod tests {
         let frame = seal_pq_envelope(alice.pq_keys().public_key(), &encode_wire(&forged)?)?;
         assert!(alice.process_incoming_wire_frame(&frame).is_err());
 
-        assert!(alice.storage().get_contact(mallory.local_account_id())?.is_none());
-        assert!(alice
-            .storage()
-            .list_active_members(&conv_id)?
-            .iter()
-            .all(|m| m.account_id != mallory.local_account_id()));
+        assert!(
+            alice
+                .storage()
+                .get_contact(mallory.local_account_id())?
+                .is_none()
+        );
+        assert!(
+            alice
+                .storage()
+                .list_active_members(&conv_id)?
+                .iter()
+                .all(|m| m.account_id != mallory.local_account_id())
+        );
         assert_eq!(
-            alice.storage().get_conversation(&conv_id)?.and_then(|c| c.title),
+            alice
+                .storage()
+                .get_conversation(&conv_id)?
+                .and_then(|c| c.title),
             title_before
         );
         Ok(())
@@ -5064,10 +5306,7 @@ mod tests {
         assert_eq!(deliver_due_frames(&bob, &[&restored])?, 2);
         for conv in [&conv_1, &conv_2] {
             assert_eq!(
-                restored
-                    .storage()
-                    .get_conversation(conv)?
-                    .map(|c| c.state),
+                restored.storage().get_conversation(conv)?.map(|c| c.state),
                 Some("active".to_owned())
             );
         }
@@ -5083,6 +5322,133 @@ mod tests {
                 "conversation {conv} was not re-synchronised"
             );
         }
+        Ok(())
+    }
+
+    /// Builds a `KeyPackage` that claims `device_id` but is signed by an unrelated MLS key.
+    fn foreign_key_package(dir: &std::path::Path, device_id: &str) -> Result<Vec<u8>> {
+        let storage = Storage::open(
+            &dir.join("forger.db"),
+            &SecretBox::new(Box::new([0x5A; 32])),
+        )?;
+        let provider = SubrosaMlsProvider::new(storage.connection())?;
+        let (_, _, kp_bytes) =
+            MlsService::generate_identity_and_key_package(&provider, device_id.as_bytes())?;
+        Ok(kp_bytes)
+    }
+
+    #[test]
+    fn invite_key_package_must_be_signed_by_the_certified_device_key() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_f = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let mut invite = fetch_test_invite(&mut bob, &ep_b)?;
+        let forged = foreign_key_package(dir_f.path(), &invite.device_cert.device_id)?;
+        invite.mls_key_package_b64 = URL_SAFE_NO_PAD.encode(forged);
+
+        let Err(err) = alice.accept_one_time_invite_and_start_chat(invite, None) else {
+            return Err(SubrosaError::Crypto("foreign key package was accepted"));
+        };
+        assert!(format!("{err:?}").contains("not bound to the device certificate"));
+        assert_eq!(alice.storage().list_conversations()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_with_substituted_key_package_is_rejected() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_f = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+
+        let backup_pass = SecretString::from("offline-backup-pass-987".to_owned());
+        let backup =
+            alice.export_backup_bytes(&backup_pass, false, BackupKdfParams::fast_for_tests())?;
+        drop(alice);
+        let dir_a_new = tempdir()?;
+        let restored = SubrosaEngine::restore_from_backup_bytes(
+            &dir_a_new.path().join("subrosa.db"),
+            &dir_a_new.path().join("keystore.salt"),
+            &Argon2idMasterPasswordProvider::new(
+                SecretString::from("new-device-pw-456".to_owned()),
+                Argon2Params::fast_for_tests(),
+            ),
+            &backup,
+            &backup_pass,
+            "Mac-A2",
+        )?;
+        let restored_cert: DeviceCert = serde_json::from_slice(
+            restored
+                .storage()
+                .get_local_device()?
+                .and_then(|d| d.device_cert_bytes)
+                .as_deref()
+                .ok_or(SubrosaError::Serialization("missing restored cert"))?,
+        )
+        .map_err(|_| SubrosaError::Serialization("restored cert decode"))?;
+
+        // An attacker replays the genuine, root-signed certificate with their own KeyPackage.
+        let forged = foreign_key_package(dir_f.path(), &restored_cert.device_id)?;
+        let provider = SubrosaMlsProvider::new(bob.storage().connection())?;
+        let Err(err) = bob.handle_inbound_reconnect(
+            &provider,
+            "Alice",
+            &restored_cert,
+            &URL_SAFE_NO_PAD.encode(forged),
+            std::slice::from_ref(&conv_id),
+            current_unix_ts(),
+        ) else {
+            return Err(SubrosaError::Crypto("substituted key package was accepted"));
+        };
+        assert!(format!("{err:?}").contains("not bound to the device certificate"));
+        assert!(
+            !bob.storage()
+                .list_active_members(&conv_id)?
+                .iter()
+                .any(|m| m.device_id == restored_cert.device_id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_adds_require_a_leaf_bound_to_the_device_certificate() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_f = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+
+        let bob_device = bob.local_device.device_id.clone();
+        let bob_key = bob
+            .local_device
+            .mls_signature_pubkey
+            .clone()
+            .ok_or(SubrosaError::Serialization("missing bob mls key"))?;
+        let genuine = ProposedLeaf {
+            identity: bob_device.as_bytes().to_vec(),
+            signature_key: bob_key,
+        };
+        assert!(alice.added_leaf_is_certified(&genuine, &[]));
+
+        let forged_kp = foreign_key_package(dir_f.path(), &bob_device)?;
+        let provider = SubrosaMlsProvider::new(alice.storage().connection())?;
+        let forged = MlsService::key_package_leaf(&provider, &forged_kp)?;
+        assert_eq!(forged.identity, genuine.identity);
+        assert!(!alice.added_leaf_is_certified(&forged, &[]));
+
+        // A genuine certificate sent along with the commit does not help a foreign key either.
+        let bob_cert = bob.current_or_sign_device_cert()?;
+        let offered = [MemberCertEntry {
+            account_id: bob.local_account.account_id.clone(),
+            display_name: "Bob".into(),
+            device_cert: bob_cert,
+        }];
+        assert!(!alice.added_leaf_is_certified(&forged, &offered));
         Ok(())
     }
 }

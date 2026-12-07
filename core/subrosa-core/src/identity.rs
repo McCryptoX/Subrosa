@@ -25,17 +25,20 @@ use crate::{
 
 /// Prefix for compact (< 250-byte, QR-sized) v2 rendezvous invite tokens.
 pub const COMPACT_INVITE_PREFIX: &str = "subrosa://inv2/";
-const DEVICE_CERT_VERSION: u16 = 2;
+const DEVICE_CERT_VERSION: u16 = 3;
 pub(crate) const INVITE_BUNDLE_VERSION: u16 = 1;
 const COMPACT_INVITE_VERSION: u16 = 2;
 const ED25519_PK_LEN: usize = 32;
-const MLDSA87_VK_LEN: usize = 2592;
+pub(crate) const MLDSA87_VK_LEN: usize = 2592;
 const MLDSA87_SIG_LEN: usize = 4627;
 /// Combined hybrid `Root-Identity-Public-Key` length (`Ed25519 32 B || ML-DSA-87 2592 B`).
 pub const HYBRID_ROOT_PUBKEY_LEN: usize = ED25519_PK_LEN + MLDSA87_VK_LEN;
 const ROOT_ED25519_INFO: &[u8] = b"subrosa-root-ed25519-cnsa2-v2";
 const ROOT_MLDSA87_INFO: &[u8] = b"subrosa-root-mldsa87-cnsa2-v2";
-const CERT_DOMAIN: &[u8] = b"subrosa-device-cert-cnsa2-v2\0";
+const CERT_DOMAIN: &[u8] = b"subrosa-device-cert-cnsa2-v3\0";
+const MLS_SIGNATURE_KEY_HASH_DOMAIN: &[u8] = b"subrosa-mls-signature-key-v1\0";
+/// Length of the MLS signature key commitment embedded in a [`DeviceCert`].
+pub const MLS_SIGNATURE_KEY_HASH_LEN: usize = 32;
 const INVITE_SECRET_HASH_DOMAIN: &[u8] = b"subrosa-invite-secret-cnsa2-v2\0";
 const ROOT_PK_PIN_DOMAIN: &[u8] = b"subrosa-root-pin-cnsa2-v2\0";
 const EMOJI_DOMAIN: &[u8] = b"subrosa-safety-emoji-cnsa2-v2\0";
@@ -104,7 +107,11 @@ impl RootIdentityKey {
     pub fn verifying_key_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HYBRID_ROOT_PUBKEY_LEN);
         out.extend_from_slice(&self.ed25519.verifying_key().to_bytes());
-        out.extend_from_slice(MlDsaKeypair::verifying_key(self.mldsa87.as_ref()).encode().as_slice());
+        out.extend_from_slice(
+            MlDsaKeypair::verifying_key(self.mldsa87.as_ref())
+                .encode()
+                .as_slice(),
+        );
         out
     }
 
@@ -142,6 +149,12 @@ pub struct DeviceCert {
     pub transport_pubkey_mlkem1024_b64: String,
     /// Device v3 `.onion` endpoint handle (redacted in `Debug`).
     pub device_endpoint_onion: String,
+    /// Commitment to the device's MLS (`ML-DSA-87`) signature key (32 bytes, base64url).
+    ///
+    /// Every MLS leaf claiming this `device_id` must carry exactly this signature key, so a
+    /// group member cannot register a contact's device identity under a key of their own.
+    #[serde(with = "crate::crypto::wire_bytes")]
+    pub mls_signature_key_hash_b64: String,
     /// Issuance UNIX timestamp (seconds).
     pub issued_at: i64,
     /// Monotonically increasing certificate sequence number.
@@ -201,6 +214,7 @@ impl DeviceCert {
         device_signing_pubkey: &[u8],
         transport_pubkey_x25519: &[u8],
         transport_pubkey_mlkem1024: &[u8],
+        mls_signature_pubkey: &[u8],
         device_endpoint: &EndpointHandle,
         issued_at: i64,
         sequence_number: u64,
@@ -209,8 +223,11 @@ impl DeviceCert {
         if device_signing_pubkey.len() != 32
             || transport_pubkey_x25519.len() != 32
             || transport_pubkey_mlkem1024.len() != 1568
+            || mls_signature_pubkey.len() != MLDSA87_VK_LEN
         {
-            return Err(SubrosaError::Crypto("invalid device cert public key length"));
+            return Err(SubrosaError::Crypto(
+                "invalid device cert public key length",
+            ));
         }
 
         let root_pk = root_key.verifying_key_bytes();
@@ -222,6 +239,8 @@ impl DeviceCert {
             transport_pubkey_x25519_b64: URL_SAFE_NO_PAD.encode(transport_pubkey_x25519),
             transport_pubkey_mlkem1024_b64: URL_SAFE_NO_PAD.encode(transport_pubkey_mlkem1024),
             device_endpoint_onion: device_endpoint.as_str().to_owned(),
+            mls_signature_key_hash_b64: URL_SAFE_NO_PAD
+                .encode(mls_signature_key_hash(mls_signature_pubkey)),
             issued_at,
             sequence_number,
             revoke_prior_devices,
@@ -245,7 +264,9 @@ impl DeviceCert {
             .decode(&self.root_signing_pubkey_b64)
             .map_err(|_| SubrosaError::Serialization("invalid root pubkey base64"))?;
         if raw.len() != HYBRID_ROOT_PUBKEY_LEN {
-            return Err(SubrosaError::Serialization("invalid hybrid root pubkey length"));
+            return Err(SubrosaError::Serialization(
+                "invalid hybrid root pubkey length",
+            ));
         }
         Ok(raw)
     }
@@ -289,7 +310,9 @@ impl DeviceCert {
             return Err(SubrosaError::Crypto("empty device_id in cert"));
         }
         if expected_root_pk.len() != HYBRID_ROOT_PUBKEY_LEN {
-            return Err(SubrosaError::Crypto("invalid pinned hybrid root key length"));
+            return Err(SubrosaError::Crypto(
+                "invalid pinned hybrid root key length",
+            ));
         }
         let claimed_root = self.extract_root_pubkey()?;
         if !bool::from(claimed_root.as_slice().ct_eq(expected_root_pk)) {
@@ -321,20 +344,43 @@ impl DeviceCert {
             .decode(&self.root_signature_mldsa87_b64)
             .map_err(|_| SubrosaError::Crypto("invalid cert ml-dsa-87 signature encoding"))?;
         if mldsa_sig_bytes.len() != MLDSA87_SIG_LEN {
-            return Err(SubrosaError::Crypto("invalid cert ml-dsa-87 signature length"));
+            return Err(SubrosaError::Crypto(
+                "invalid cert ml-dsa-87 signature length",
+            ));
         }
         let encoded_mldsa_vk: &EncodedVerifyingKey<MlDsa87> = mldsa_pk_slice
             .try_into()
             .map_err(|_| SubrosaError::Crypto("invalid ml-dsa-87 root key length"))?;
         let mldsa_vk = MlDsaVerifyingKey::<MlDsa87>::decode(encoded_mldsa_vk);
-        let encoded_mldsa_sig: &EncodedSignature<MlDsa87> = mldsa_sig_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| SubrosaError::Crypto("invalid cert ml-dsa-87 signature slice"))?;
+        let encoded_mldsa_sig: &EncodedSignature<MlDsa87> =
+            mldsa_sig_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| SubrosaError::Crypto("invalid cert ml-dsa-87 signature slice"))?;
         let mldsa_sig = MlDsaSignature::<MlDsa87>::decode(encoded_mldsa_sig)
             .ok_or(SubrosaError::Crypto("malformed cert ml-dsa-87 signature"))?;
         MlDsaVerifier::verify(&mldsa_vk, &msg, &mldsa_sig)
             .map_err(|_| SubrosaError::Crypto("invalid device cert ml-dsa-87 signature"))
+    }
+
+    /// Returns whether `signature_key` is the MLS signature key this certificate commits to.
+    #[must_use]
+    pub fn binds_mls_signature_key(&self, signature_key: &[u8]) -> bool {
+        let Ok(committed) = URL_SAFE_NO_PAD.decode(&self.mls_signature_key_hash_b64) else {
+            return false;
+        };
+        committed.len() == MLS_SIGNATURE_KEY_HASH_LEN
+            && bool::from(
+                committed
+                    .as_slice()
+                    .ct_eq(&mls_signature_key_hash(signature_key)),
+            )
+    }
+
+    /// Returns whether an MLS leaf (credential identity + signature key) belongs to this device.
+    #[must_use]
+    pub fn binds_mls_leaf(&self, identity: &[u8], signature_key: &[u8]) -> bool {
+        identity == self.device_id.as_bytes() && self.binds_mls_signature_key(signature_key)
     }
 
     fn canonical_signing_bytes(&self) -> Result<Vec<u8>> {
@@ -349,6 +395,15 @@ impl DeviceCert {
         push_len_prefixed(&mut out, &decoded.x25519_pk);
         push_len_prefixed(&mut out, &decoded.mlkem1024_ek);
         push_len_prefixed(&mut out, decoded.endpoint.as_str().as_bytes());
+        let mls_key_hash = URL_SAFE_NO_PAD
+            .decode(&self.mls_signature_key_hash_b64)
+            .map_err(|_| SubrosaError::Serialization("invalid mls signature key hash"))?;
+        if mls_key_hash.len() != MLS_SIGNATURE_KEY_HASH_LEN {
+            return Err(SubrosaError::Crypto(
+                "invalid mls signature key hash length",
+            ));
+        }
+        push_len_prefixed(&mut out, &mls_key_hash);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.sequence_number.to_be_bytes());
         out.push(u8::from(self.revoke_prior_devices));
@@ -391,6 +446,18 @@ impl fmt::Debug for OneTimeInviteToken {
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
+}
+
+/// Computes the 256-bit commitment to an MLS signature public key stored in a [`DeviceCert`].
+#[must_use]
+pub fn mls_signature_key_hash(signature_key: &[u8]) -> [u8; MLS_SIGNATURE_KEY_HASH_LEN] {
+    let mut hasher = Sha512::new();
+    hasher.update(MLS_SIGNATURE_KEY_HASH_DOMAIN);
+    hasher.update(signature_key);
+    let digest: [u8; 64] = hasher.finalize().into();
+    let mut out = [0u8; MLS_SIGNATURE_KEY_HASH_LEN];
+    out.copy_from_slice(&digest[..MLS_SIGNATURE_KEY_HASH_LEN]);
+    out
 }
 
 /// Computes the domain-separated SHA-512 hash stored for validating single-use invite secrets.
@@ -459,7 +526,9 @@ impl CompactInviteToken {
     /// Returns [`SubrosaError`] if version, `.onion` stem, or 32-byte fields are invalid.
     pub fn encode_token(&self) -> Result<String> {
         if self.v != COMPACT_INVITE_VERSION {
-            return Err(SubrosaError::Serialization("unsupported compact invite version"));
+            return Err(SubrosaError::Serialization(
+                "unsupported compact invite version",
+            ));
         }
         let ep = EndpointHandle::parse(&self.ep)?;
         let stem = ep
@@ -476,7 +545,9 @@ impl CompactInviteToken {
             .decode(&self.rk)
             .map_err(|_| SubrosaError::Serialization("invalid compact invite root pin"))?;
         if secret.len() != 32 || pin.len() != 32 {
-            return Err(SubrosaError::Serialization("invalid compact invite field length"));
+            return Err(SubrosaError::Serialization(
+                "invalid compact invite field length",
+            ));
         }
         let mut buf = Vec::with_capacity(COMPACT_INVITE_WIRE_LEN);
         buf.extend_from_slice(&self.v.to_be_bytes());
@@ -484,7 +555,10 @@ impl CompactInviteToken {
         buf.extend_from_slice(&secret);
         buf.extend_from_slice(&pin);
         buf.extend_from_slice(stem.as_bytes());
-        Ok(format!("{COMPACT_INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(buf)))
+        Ok(format!(
+            "{COMPACT_INVITE_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(buf)
+        ))
     }
 
     /// Parses and validates a `subrosa://inv2/...` compact binary token.
@@ -504,7 +578,9 @@ impl CompactInviteToken {
         }
         let v = u16::from_be_bytes([raw[0], raw[1]]);
         if v != COMPACT_INVITE_VERSION {
-            return Err(SubrosaError::Serialization("unsupported compact invite version"));
+            return Err(SubrosaError::Serialization(
+                "unsupported compact invite version",
+            ));
         }
         let exp_bytes: [u8; 8] = raw[2..10]
             .try_into()
@@ -605,8 +681,9 @@ mod tests {
         let root_pk = root.verifying_key_bytes();
         assert_eq!(root_pk.len(), HYBRID_ROOT_PUBKEY_LEN);
         let pq = PqTransportKeypair::from_device_seed(&[7u8; 32])?;
-        let ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion")?;
+        let ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion",
+        )?;
 
         let mut cert = DeviceCert::sign_new(
             &root,
@@ -614,12 +691,22 @@ mod tests {
             &[9u8; 32],
             &pq.public_key().x25519_pk,
             &pq.public_key().mlkem1024_ek,
+            &[5u8; MLDSA87_VK_LEN],
             &ep,
             1_700_000_000,
             1,
             false,
         )?;
         cert.verify(&root_pk)?;
+        assert!(cert.binds_mls_leaf(b"dev-1", &[5u8; MLDSA87_VK_LEN]));
+        assert!(!cert.binds_mls_leaf(b"dev-1", &[4u8; MLDSA87_VK_LEN]));
+        assert!(!cert.binds_mls_leaf(b"dev-2", &[5u8; MLDSA87_VK_LEN]));
+
+        // Swapping the MLS key commitment must invalidate the root signatures.
+        let mut mls_tampered = cert.clone();
+        mls_tampered.mls_signature_key_hash_b64 =
+            URL_SAFE_NO_PAD.encode(mls_signature_key_hash(&[4u8; MLDSA87_VK_LEN]));
+        assert!(mls_tampered.verify(&root_pk).is_err());
 
         // Tampering with sequence_number must invalidate both signatures.
         let mut seq_tampered = cert.clone();
@@ -650,10 +737,12 @@ mod tests {
         let (_s1, r1) = RootIdentityKey::generate()?;
         let (_s2, r2) = RootIdentityKey::generate()?;
         let pq = PqTransportKeypair::from_device_seed(&[3u8; 32])?;
-        let chat_ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion")?;
-        let invite_ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion")?;
+        let chat_ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.onion",
+        )?;
+        let invite_ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion",
+        )?;
 
         let cert = DeviceCert::sign_new(
             &r1,
@@ -661,6 +750,7 @@ mod tests {
             &[1u8; 32],
             &pq.public_key().x25519_pk,
             &pq.public_key().mlkem1024_ek,
+            &[6u8; MLDSA87_VK_LEN],
             &chat_ep,
             100,
             1,
@@ -680,8 +770,10 @@ mod tests {
         let decoded: OneTimeInviteToken = crate::crypto::decode_wire(&encoded)?;
         assert_eq!(decoded.invite_id, "inv-1");
 
-        let e_ab = compute_verification_emojis(&r1.verifying_key_bytes(), &r2.verifying_key_bytes());
-        let e_ba = compute_verification_emojis(&r2.verifying_key_bytes(), &r1.verifying_key_bytes());
+        let e_ab =
+            compute_verification_emojis(&r1.verifying_key_bytes(), &r2.verifying_key_bytes());
+        let e_ba =
+            compute_verification_emojis(&r2.verifying_key_bytes(), &r1.verifying_key_bytes());
         assert_eq!(e_ab, e_ba);
         assert_eq!(e_ab.split_whitespace().count(), 4);
         Ok(())
@@ -691,8 +783,9 @@ mod tests {
     fn compact_invite_token_fits_qr_budget_and_pins_root_key() -> Result<()> {
         let (_s1, r1) = RootIdentityKey::generate()?;
         let (_s2, r2) = RootIdentityKey::generate()?;
-        let invite_ep =
-            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion")?;
+        let invite_ep = EndpointHandle::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion",
+        )?;
         let pin = hash_root_pubkey_pin(&r1.verifying_key_bytes());
         let compact = CompactInviteToken {
             v: 2,
@@ -710,7 +803,11 @@ mod tests {
         );
         let decoded = CompactInviteToken::decode_token(&encoded)?;
         decoded.verify_root_pubkey_pin(&r1.verifying_key_bytes())?;
-        assert!(decoded.verify_root_pubkey_pin(&r2.verifying_key_bytes()).is_err());
+        assert!(
+            decoded
+                .verify_root_pubkey_pin(&r2.verifying_key_bytes())
+                .is_err()
+        );
         assert!(format!("{decoded:?}").contains("[REDACTED]"));
         Ok(())
     }

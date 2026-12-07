@@ -16,8 +16,8 @@ use openmls::{
     key_packages::{KeyPackage, KeyPackageBundle, KeyPackageIn},
     prelude::{
         Ciphersuite, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn,
-        OpenMlsProvider, ProcessedMessageContent, ProtocolVersion,
-        PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, Sender, SenderRatchetConfiguration,
+        OpenMlsProvider, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent,
+        ProtocolVersion, Sender, SenderRatchetConfiguration,
     },
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -31,6 +31,15 @@ use crate::{
     error::{Result, SubrosaError},
     storage::JsonCodec,
 };
+
+/// Identity and signature key of a leaf that a commit wants to add to a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedLeaf {
+    /// MLS basic credential identity (`device_id` bytes).
+    pub identity: Vec<u8>,
+    /// MLS leaf signature public key.
+    pub signature_key: Vec<u8>,
+}
 
 /// Experimental IETF draft PQ ciphersuite (`0x0906`): ML-KEM-1024 + AES-256-GCM + SHA-512 + ML-DSA-87.
 pub const SUBROSA_CIPHERSUITE: Ciphersuite =
@@ -173,6 +182,109 @@ impl fmt::Debug for ProcessedMlsEvent {
 pub struct MlsService {}
 
 impl MlsService {
+    /// Generates and stores the device's single, stable MLS signature key pair.
+    ///
+    /// Its public key is committed to in the root-signed `DeviceCert`, which lets every peer
+    /// check that an MLS leaf claiming a `device_id` really belongs to that device.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Mls`] if key generation or storage fails.
+    pub fn create_device_signature_keypair(
+        provider: &SubrosaMlsProvider<'_>,
+    ) -> Result<SignatureKeyPair> {
+        let pair = SignatureKeyPair::generate(
+            provider.crypto(),
+            SUBROSA_CIPHERSUITE.signature_algorithm(),
+        )
+        .map_err(|e| SubrosaError::Mls(format!("sig keygen failed: {e:?}")))?;
+        pair.store(provider.storage())
+            .map_err(|e| SubrosaError::Mls(format!("sig store failed: {e}")))?;
+        Ok(pair)
+    }
+
+    /// Loads a stored MLS signature key pair by its public key.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Mls`] if the key pair is not stored.
+    pub fn load_signature_keypair(
+        provider: &SubrosaMlsProvider<'_>,
+        public_key: &[u8],
+    ) -> Result<SignatureKeyPair> {
+        SignatureKeyPair::read(
+            provider.storage(),
+            public_key,
+            SUBROSA_CIPHERSUITE.signature_algorithm(),
+        )
+        .ok_or_else(|| SubrosaError::Mls("missing local mls signature keypair".into()))
+    }
+
+    /// Builds a serialized `KeyPackage` for `identity_bytes` signed by the device's stable
+    /// MLS signature key, storing the key pair so groups created from it can sign.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Mls`] if storing the key or building the package fails.
+    pub fn generate_key_package(
+        provider: &SubrosaMlsProvider<'_>,
+        identity_bytes: &[u8],
+        signature_keys: &SignatureKeyPair,
+    ) -> Result<(CredentialWithKey, Vec<u8>)> {
+        signature_keys
+            .store(provider.storage())
+            .map_err(|e| SubrosaError::Mls(format!("sig store failed: {e}")))?;
+        let credential_with_key = CredentialWithKey {
+            credential: BasicCredential::new(identity_bytes.to_vec()).into(),
+            signature_key: signature_keys.public().into(),
+        };
+        let bundle: KeyPackageBundle = KeyPackage::builder()
+            .build(
+                SUBROSA_CIPHERSUITE,
+                provider,
+                &signature_keys.signer(provider.crypto()),
+                credential_with_key.clone(),
+            )
+            .map_err(|e| SubrosaError::Mls(format!("key package build failed: {e:?}")))?;
+        let kp_bytes = bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|e| SubrosaError::Mls(format!("key package serialize failed: {e}")))?;
+        Ok((credential_with_key, kp_bytes))
+    }
+
+    /// Validates a serialized `KeyPackage` and returns the leaf it would add.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Mls`] if the package is malformed or its signature is invalid.
+    pub fn key_package_leaf(
+        provider: &SubrosaMlsProvider<'_>,
+        kp_bytes: &[u8],
+    ) -> Result<ProposedLeaf> {
+        let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
+            .map_err(|e| SubrosaError::Mls(format!("key package decode failed: {e}")))?;
+        let kp = kp_in
+            .validate(provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|e| SubrosaError::Mls(format!("key package invalid: {e:?}")))?;
+        if kp.ciphersuite() != SUBROSA_CIPHERSUITE {
+            return Err(SubrosaError::Mls("key package ciphersuite mismatch".into()));
+        }
+        let leaf = kp.leaf_node();
+        Ok(ProposedLeaf {
+            identity: leaf.credential().serialized_content().to_vec(),
+            signature_key: leaf.signature_key().as_slice().to_vec(),
+        })
+    }
+
+    /// Returns `(identity, signature_key)` for every current member of `group`.
+    #[must_use]
+    pub fn member_leaves(group: &MlsGroup) -> Vec<ProposedLeaf> {
+        group
+            .members()
+            .map(|m| ProposedLeaf {
+                identity: m.credential.serialized_content().to_vec(),
+                signature_key: m.signature_key.clone(),
+            })
+            .collect()
+    }
+
     /// Generates a new MLS signing identity, stores its private key in `SQLCipher`,
     /// and builds a serialized `KeyPackage` ready for contact/device exchange.
     ///
@@ -183,9 +295,11 @@ impl MlsService {
         identity_bytes: &[u8],
     ) -> Result<(CredentialWithKey, SignatureKeyPair, Vec<u8>)> {
         let credential = BasicCredential::new(identity_bytes.to_vec());
-        let signature_keys =
-            SignatureKeyPair::generate(provider.crypto(), SUBROSA_CIPHERSUITE.signature_algorithm())
-                .map_err(|e| SubrosaError::Mls(format!("sig keygen failed: {e:?}")))?;
+        let signature_keys = SignatureKeyPair::generate(
+            provider.crypto(),
+            SUBROSA_CIPHERSUITE.signature_algorithm(),
+        )
+        .map_err(|e| SubrosaError::Mls(format!("sig keygen failed: {e:?}")))?;
         signature_keys
             .store(provider.storage())
             .map_err(|e| SubrosaError::Mls(format!("sig store failed: {e}")))?;
@@ -247,7 +361,10 @@ impl MlsService {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Mls`] if loading fails or the group does not exist.
-    pub fn load_group(provider: &SubrosaMlsProvider<'_>, group_id_bytes: &[u8]) -> Result<MlsGroup> {
+    pub fn load_group(
+        provider: &SubrosaMlsProvider<'_>,
+        group_id_bytes: &[u8],
+    ) -> Result<MlsGroup> {
         MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id_bytes))
             .map_err(|e| SubrosaError::Mls(format!("load_group failed: {e}")))?
             .ok_or_else(|| SubrosaError::Mls("mls group not found".into()))
@@ -374,7 +491,9 @@ impl MlsService {
     /// Enforces the P0 safe fork rule: only auto-requeue unacknowledged messages from a
     /// discarded branch when the winning branch involved zero membership changes.
     #[must_use]
-    pub const fn should_auto_requeue_after_fork(winning_branch_had_membership_change: bool) -> bool {
+    pub const fn should_auto_requeue_after_fork(
+        winning_branch_had_membership_change: bool,
+    ) -> bool {
         !winning_branch_had_membership_change
     }
 
@@ -492,10 +611,14 @@ impl MlsService {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Mls`] if deserialization, authentication, or commit merge fails.
+    ///
+    /// `authorize_add` decides, before anything is merged, whether each leaf a commit adds is
+    /// backed by a certificate for its device. Commits adding an unauthorized leaf are rejected.
     pub fn process_incoming(
         provider: &SubrosaMlsProvider<'_>,
         group: &mut MlsGroup,
         msg_bytes: &[u8],
+        authorize_add: &dyn Fn(&ProposedLeaf) -> bool,
     ) -> Result<ProcessedMlsEvent> {
         let msg_in = MlsMessageIn::tls_deserialize_exact(msg_bytes)
             .map_err(|e| SubrosaError::Mls(format!("mls message decode failed: {e}")))?;
@@ -523,7 +646,7 @@ impl MlsService {
                 })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                validate_commit_identities(group, &staged, committer)?;
+                validate_commit_identities(group, &staged, committer, authorize_add)?;
                 group
                     .merge_staged_commit(provider, *staged)
                     .map_err(|e| SubrosaError::Mls(format!("merge_staged_commit failed: {e:?}")))?;
@@ -549,17 +672,17 @@ impl MlsService {
                 Ok(ProcessedMlsEvent::ProposalStored)
             }
             ProcessedMessageContent::OwnPendingCommit => {
-                group
-                    .merge_pending_commit(provider)
-                    .map_err(|e| SubrosaError::Mls(format!("merge_pending_commit failed: {e:?}")))?;
+                group.merge_pending_commit(provider).map_err(|e| {
+                    SubrosaError::Mls(format!("merge_pending_commit failed: {e:?}"))
+                })?;
                 Ok(ProcessedMlsEvent::CommitApplied {
                     new_epoch: group.epoch().as_u64(),
                     epoch_authenticator: group.epoch_authenticator().as_slice().to_vec(),
                 })
             }
-            ProcessedMessageContent::OwnPrivateMessage => {
-                Err(SubrosaError::Mls("ignoring own echoed private message".into()))
-            }
+            ProcessedMessageContent::OwnPrivateMessage => Err(SubrosaError::Mls(
+                "ignoring own echoed private message".into(),
+            )),
         }
     }
 
@@ -585,10 +708,19 @@ fn validate_commit_identities(
     group: &MlsGroup,
     staged: &StagedCommit,
     committer: Option<LeafNodeIndex>,
+    authorize_add: &dyn Fn(&ProposedLeaf) -> bool,
 ) -> Result<()> {
-    let current: BTreeMap<LeafNodeIndex, Vec<u8>> = group
+    let current: BTreeMap<LeafNodeIndex, ProposedLeaf> = group
         .members()
-        .map(|m| (m.index, m.credential.serialized_content().to_vec()))
+        .map(|m| {
+            (
+                m.index,
+                ProposedLeaf {
+                    identity: m.credential.serialized_content().to_vec(),
+                    signature_key: m.signature_key.clone(),
+                },
+            )
+        })
         .collect();
     let removed: BTreeSet<LeafNodeIndex> = staged
         .remove_proposals()
@@ -597,20 +729,23 @@ fn validate_commit_identities(
     let mut taken: BTreeSet<Vec<u8>> = current
         .iter()
         .filter(|(idx, _)| !removed.contains(idx))
-        .map(|(_, id)| id.clone())
+        .map(|(_, leaf)| leaf.identity.clone())
         .collect();
 
     for add in staged.add_proposals() {
-        let identity = add
-            .add_proposal()
-            .key_package()
-            .leaf_node()
-            .credential()
-            .serialized_content()
-            .to_vec();
-        if !taken.insert(identity) {
+        let leaf_node = add.add_proposal().key_package().leaf_node();
+        let leaf = ProposedLeaf {
+            identity: leaf_node.credential().serialized_content().to_vec(),
+            signature_key: leaf_node.signature_key().as_slice().to_vec(),
+        };
+        if !taken.insert(leaf.identity.clone()) {
             return Err(SubrosaError::Mls(
                 "commit adds a duplicate member identity".into(),
+            ));
+        }
+        if !authorize_add(&leaf) {
+            return Err(SubrosaError::Mls(
+                "commit adds a member without a matching device certificate".into(),
             ));
         }
     }
@@ -619,26 +754,32 @@ fn validate_commit_identities(
         let Sender::Member(leaf) = update.sender() else {
             return Err(SubrosaError::Mls("update proposal from non-member".into()));
         };
-        let new_identity = update
-            .update_proposal()
-            .leaf_node()
-            .credential()
-            .serialized_content();
-        if current.get(leaf).map(Vec::as_slice) != Some(new_identity) {
+        let new_leaf = update.update_proposal().leaf_node();
+        if !current
+            .get(leaf)
+            .is_some_and(|old| same_leaf_identity(old, new_leaf))
+        {
             return Err(SubrosaError::Mls("update changes member identity".into()));
         }
     }
 
     if let Some(path_leaf) = staged.update_path_leaf_node() {
-        let new_identity = path_leaf.credential().serialized_content();
         let unchanged = committer
             .and_then(|leaf| current.get(&leaf))
-            .is_some_and(|id| id.as_slice() == new_identity);
+            .is_some_and(|old| same_leaf_identity(old, path_leaf));
         if !unchanged {
-            return Err(SubrosaError::Mls("commit path changes member identity".into()));
+            return Err(SubrosaError::Mls(
+                "commit path changes member identity".into(),
+            ));
         }
     }
     Ok(())
+}
+
+/// Device MLS signature keys are stable and certified, so neither may change in place.
+fn same_leaf_identity(old: &ProposedLeaf, new_leaf: &openmls::prelude::LeafNode) -> bool {
+    old.identity.as_slice() == new_leaf.credential().serialized_content()
+        && old.signature_key.as_slice() == new_leaf.signature_key().as_slice()
 }
 
 // =============================================================================
@@ -854,7 +995,7 @@ mod tests {
             &sig_alice,
             b"hallo bob via xwing",
         )?;
-        match MlsService::process_incoming(&p_bob1, &mut g_bob1, &ct1)? {
+        match MlsService::process_incoming(&p_bob1, &mut g_bob1, &ct1, &|_| true)? {
             ProcessedMlsEvent::ApplicationMessage { plaintext, .. } => {
                 assert_eq!(plaintext, b"hallo bob via xwing");
             }
@@ -866,7 +1007,8 @@ mod tests {
             MlsService::add_members(&p_alice, &mut g_alice, &sig_alice, &[&kp_charlie, &kp_bob2])?;
         assert_eq!(add_more.new_epoch, 2);
 
-        match MlsService::process_incoming(&p_bob1, &mut g_bob1, &add_more.commit_bytes)? {
+        match MlsService::process_incoming(&p_bob1, &mut g_bob1, &add_more.commit_bytes, &|_| true)?
+        {
             ProcessedMlsEvent::CommitApplied { new_epoch, .. } => assert_eq!(new_epoch, 2),
             _ => return Err(SubrosaError::Mls("expected commit".into())),
         }
@@ -884,7 +1026,7 @@ mod tests {
             (&p_bob1, &mut g_bob1),
             (&p_bob2, &mut g_bob2),
         ] {
-            match MlsService::process_incoming(prov, grp, &ct_group)? {
+            match MlsService::process_incoming(prov, grp, &ct_group, &|_| true)? {
                 ProcessedMlsEvent::ApplicationMessage { plaintext, .. } => {
                     assert_eq!(plaintext, b"welcome all devices");
                 }
@@ -898,9 +1040,9 @@ mod tests {
         let rm_out = MlsService::remove_members(&p_alice, &mut g_alice, &sig_alice, &[bob2_leaf])?;
         assert_eq!(rm_out.new_epoch, 3);
 
-        MlsService::process_incoming(&p_bob1, &mut g_bob1, &rm_out.commit_bytes)?;
-        MlsService::process_incoming(&p_charlie, &mut g_charlie, &rm_out.commit_bytes)?;
-        MlsService::process_incoming(&p_bob2, &mut g_bob2, &rm_out.commit_bytes)?;
+        MlsService::process_incoming(&p_bob1, &mut g_bob1, &rm_out.commit_bytes, &|_| true)?;
+        MlsService::process_incoming(&p_charlie, &mut g_charlie, &rm_out.commit_bytes, &|_| true)?;
+        MlsService::process_incoming(&p_bob2, &mut g_bob2, &rm_out.commit_bytes, &|_| true)?;
 
         let post_revoke = MlsService::encrypt_application_message(
             &p_bob1,
@@ -908,15 +1050,22 @@ mod tests {
             &sig_bob1,
             b"secret after revocation",
         )?;
-        assert!(MlsService::process_incoming(&p_alice, &mut g_alice, &post_revoke).is_ok());
-        assert!(MlsService::process_incoming(&p_charlie, &mut g_charlie, &post_revoke).is_ok());
-        assert!(MlsService::process_incoming(&p_bob2, &mut g_bob2, &post_revoke).is_err());
+        assert!(
+            MlsService::process_incoming(&p_alice, &mut g_alice, &post_revoke, &|_| true).is_ok()
+        );
+        assert!(
+            MlsService::process_incoming(&p_charlie, &mut g_charlie, &post_revoke, &|_| true)
+                .is_ok()
+        );
+        assert!(
+            MlsService::process_incoming(&p_bob2, &mut g_bob2, &post_revoke, &|_| true).is_err()
+        );
 
         // 5. PCS self-update rotates epoch cleanly.
         let pcs = MlsService::self_update(&p_bob1, &mut g_bob1, &sig_bob1)?;
         assert_eq!(pcs.new_epoch, 4);
-        MlsService::process_incoming(&p_alice, &mut g_alice, &pcs.commit_bytes)?;
-        MlsService::process_incoming(&p_charlie, &mut g_charlie, &pcs.commit_bytes)?;
+        MlsService::process_incoming(&p_alice, &mut g_alice, &pcs.commit_bytes, &|_| true)?;
+        MlsService::process_incoming(&p_charlie, &mut g_charlie, &pcs.commit_bytes, &|_| true)?;
         assert_eq!(
             g_alice.epoch_authenticator().as_slice(),
             g_charlie.epoch_authenticator().as_slice()
@@ -940,8 +1089,7 @@ mod tests {
         let (cred_a, sig_a, _) =
             MlsService::generate_identity_and_key_package(&p_alice, b"dev-alice-1")?;
         let (_, _, kp_b) = MlsService::generate_identity_and_key_package(&p_bob, b"dev-bob-1")?;
-        let (_, sig_b, _) =
-            MlsService::generate_identity_and_key_package(&p_bob, b"dev-bob-1")?;
+        let (_, sig_b, _) = MlsService::generate_identity_and_key_package(&p_bob, b"dev-bob-1")?;
         let (_, _, kp_alice_new) =
             MlsService::generate_identity_and_key_package(&p_alice_new, b"dev-alice-2")?;
 
@@ -970,7 +1118,8 @@ mod tests {
             &[alice_old_leaf],
             &kp_alice_new,
         )?;
-        let mut g_alice_restored = MlsService::join_from_welcome(&p_alice_new, &swap.welcome_bytes)?;
+        let mut g_alice_restored =
+            MlsService::join_from_welcome(&p_alice_new, &swap.welcome_bytes)?;
         let msg_bob_after_swap = MlsService::encrypt_application_message(
             &p_bob,
             &mut g_bob,
@@ -978,10 +1127,49 @@ mod tests {
             b"re-synced seamlessly",
         )?;
         assert!(matches!(
-            MlsService::process_incoming(&p_alice_new, &mut g_alice_restored, &msg_bob_after_swap)?,
+            MlsService::process_incoming(
+                &p_alice_new,
+                &mut g_alice_restored,
+                &msg_bob_after_swap,
+                &|_| true
+            )?,
             ProcessedMlsEvent::ApplicationMessage { .. }
         ));
-        assert!(MlsService::process_incoming(&p_alice, &mut g_alice, &msg_bob_after_swap).is_err());
+        assert!(
+            MlsService::process_incoming(&p_alice, &mut g_alice, &msg_bob_after_swap, &|_| true)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_adding_an_unauthorized_leaf_is_rejected_before_merge() -> Result<()> {
+        let s_alice = test_storage(0x61)?;
+        let s_bob = test_storage(0x62)?;
+        let s_carol = test_storage(0x63)?;
+        let p_alice = SubrosaMlsProvider::new(s_alice.connection())?;
+        let p_bob = SubrosaMlsProvider::new(s_bob.connection())?;
+        let p_carol = SubrosaMlsProvider::new(s_carol.connection())?;
+
+        let (cred_alice, sig_alice, _) =
+            MlsService::generate_identity_and_key_package(&p_alice, b"dev-alice")?;
+        let (_, _, kp_bob) = MlsService::generate_identity_and_key_package(&p_bob, b"dev-bob")?;
+        let (_, _, kp_carol) =
+            MlsService::generate_identity_and_key_package(&p_carol, b"dev-carol")?;
+        let mut g_alice = MlsService::create_group(&p_alice, &sig_alice, cred_alice, b"g-auth")?;
+        let add_bob = MlsService::add_members(&p_alice, &mut g_alice, &sig_alice, &[&kp_bob])?;
+        let mut g_bob = MlsService::join_from_welcome(&p_bob, &add_bob.welcome_bytes)?;
+        let epoch_before = g_bob.epoch().as_u64();
+
+        let add_carol = MlsService::add_members(&p_alice, &mut g_alice, &sig_alice, &[&kp_carol])?;
+        let carol_leaf = MlsService::key_package_leaf(&p_bob, &kp_carol)?;
+        let deny_carol = |leaf: &ProposedLeaf| leaf != &carol_leaf;
+        assert!(
+            MlsService::process_incoming(&p_bob, &mut g_bob, &add_carol.commit_bytes, &deny_carol)
+                .is_err()
+        );
+        assert_eq!(g_bob.epoch().as_u64(), epoch_before);
+        assert_eq!(g_bob.members().count(), 2);
         Ok(())
     }
 
@@ -1007,7 +1195,10 @@ mod tests {
 
         let rogue = MlsService::add_members(&p_bob, &mut g_bob, &sig_b, &[&kp_fake_alice])?;
         let epoch_before = g_alice.epoch().as_u64();
-        assert!(MlsService::process_incoming(&p_alice, &mut g_alice, &rogue.commit_bytes).is_err());
+        assert!(
+            MlsService::process_incoming(&p_alice, &mut g_alice, &rogue.commit_bytes, &|_| true)
+                .is_err()
+        );
         assert_eq!(g_alice.epoch().as_u64(), epoch_before);
         assert_eq!(g_alice.members().count(), 2);
         Ok(())
@@ -1029,7 +1220,10 @@ mod tests {
         };
         let pair = [c1.clone(), c2.clone()];
         let winner = select_canonical_commit(&pair);
-        assert_eq!(winner.map(|c| c.committer_device_id.as_str()), Some("dev-b"));
+        assert_eq!(
+            winner.map(|c| c.committer_device_id.as_str()),
+            Some("dev-b")
+        );
         assert_eq!(
             select_canonical_commit(&[c2, c1]).map(|c| c.committer_device_id.as_str()),
             Some("dev-b")
@@ -1037,7 +1231,8 @@ mod tests {
 
         let devices = vec!["dev-c".into(), "dev-a".into(), "dev-b".into()];
         let l1 = select_pcs_update_leader(b"auth-1", &devices);
-        let l2 = select_pcs_update_leader(b"auth-1", &["dev-b".into(), "dev-c".into(), "dev-a".into()]);
+        let l2 =
+            select_pcs_update_leader(b"auth-1", &["dev-b".into(), "dev-c".into(), "dev-a".into()]);
         assert_eq!(l1, l2);
 
         assert_eq!(detect_fork(3, b"aaa", 3, b"aaa"), ForkStatus::InSync);

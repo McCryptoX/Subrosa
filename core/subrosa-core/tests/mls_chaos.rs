@@ -98,7 +98,8 @@ fn init_test_engine(
     name: &str,
     last_char: char,
 ) -> Result<(SubrosaEngine, EndpointHandle)> {
-    let ep_str = format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{last_char}.onion");
+    let ep_str =
+        format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{last_char}.onion");
     let ep = EndpointHandle::parse(&ep_str)?;
     let ks = Argon2idMasterPasswordProvider::new(
         SecretString::from("chaos-pass-12345".to_owned()),
@@ -319,12 +320,12 @@ fn chaos_multi_party_mls_split_brain_and_remove_wins() -> Result<()> {
             MlsService::self_update(&p_a, &mut g_a, &sig_a)?
         };
         assert_eq!(commit_island_1.new_epoch, 2);
-        MlsService::process_incoming(&p_b, &mut g_b, &commit_island_1.commit_bytes)?;
+        MlsService::process_incoming(&p_b, &mut g_b, &commit_island_1.commit_bytes, &|_| true)?;
 
         // Island 2 commits concurrently at the exact same parent epoch!
         let commit_island_2 = MlsService::self_update(&p_c, &mut g_c, &sig_c)?;
         assert_eq!(commit_island_2.new_epoch, 2);
-        MlsService::process_incoming(&p_d, &mut g_d, &commit_island_2.commit_bytes)?;
+        MlsService::process_incoming(&p_d, &mut g_d, &commit_island_2.commit_bytes, &|_| true)?;
 
         // Fork MUST be detected between the two islands even though both are at epoch 2.
         assert_eq!(
@@ -341,13 +342,13 @@ fn chaos_multi_party_mls_split_brain_and_remove_wins() -> Result<()> {
         let ct_1 = MlsService::encrypt_application_message(&p_b, &mut g_b, &sig_b, b"island-1")?;
         let ct_2 = MlsService::encrypt_application_message(&p_c, &mut g_c, &sig_c, b"island-2")?;
         assert!(matches!(
-            MlsService::process_incoming(&p_a, &mut g_a, &ct_1)?,
+            MlsService::process_incoming(&p_a, &mut g_a, &ct_1, &|_| true)?,
             ProcessedMlsEvent::ApplicationMessage { .. }
         ));
-        assert!(MlsService::process_incoming(&p_c, &mut g_c, &ct_1).is_err());
-        assert!(MlsService::process_incoming(&p_d, &mut g_d, &ct_1).is_err());
-        assert!(MlsService::process_incoming(&p_a, &mut g_a, &ct_2).is_err());
-        assert!(MlsService::process_incoming(&p_b, &mut g_b, &ct_2).is_err());
+        assert!(MlsService::process_incoming(&p_c, &mut g_c, &ct_1, &|_| true).is_err());
+        assert!(MlsService::process_incoming(&p_d, &mut g_d, &ct_1, &|_| true).is_err());
+        assert!(MlsService::process_incoming(&p_a, &mut g_a, &ct_2, &|_| true).is_err());
+        assert!(MlsService::process_incoming(&p_b, &mut g_b, &ct_2, &|_| true).is_err());
 
         // Tie-breaker order independence on the two competing epoch-2 commits.
         let cand_1 = CommitCandidate {
@@ -449,7 +450,7 @@ fn mls_epochs_converge_after_seeded_partitions_and_delayed_commits() -> Result<(
                 if peer == isolated || next[peer] != index || rng.next_usize(3) == 0 {
                     delayed.push((peer, index));
                 } else {
-                    MlsService::process_incoming(receiver, group, &commit.commit_bytes)?;
+                    MlsService::process_incoming(receiver, group, &commit.commit_bytes, &|_| true)?;
                     next[peer] += 1;
                 }
             }
@@ -467,6 +468,7 @@ fn mls_epochs_converge_after_seeded_partitions_and_delayed_commits() -> Result<(
                     &receivers[peer],
                     &mut groups[peer],
                     &commits[index].commit_bytes,
+                    &|_| true,
                 );
                 if index == next[peer] {
                     assert!(
@@ -500,7 +502,7 @@ fn mls_epochs_converge_after_seeded_partitions_and_delayed_commits() -> Result<(
                 "seed {seed}",
             );
             assert!(matches!(
-                MlsService::process_incoming(receiver, group, &ciphertext)?,
+                MlsService::process_incoming(receiver, group, &ciphertext, &|_| true)?,
                 ProcessedMlsEvent::ApplicationMessage { plaintext, .. }
                     if plaintext == b"after partition"
             ));
