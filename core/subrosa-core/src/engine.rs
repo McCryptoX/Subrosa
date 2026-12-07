@@ -972,7 +972,7 @@ impl SubrosaEngine {
         self.storage.count_pending_outbound()
     }
 
-    /// Computes the symmetric 8-digit out-of-band safety code from pinned `Root-Identity-Public-Keys`.
+    /// Computes the symmetric 30-digit out-of-band safety number from pinned `Root-Identity-Public-Keys`.
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on database query failure.

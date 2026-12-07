@@ -640,7 +640,13 @@ pub fn try_unpack_jit_outbound_payload(stored: &[u8]) -> Result<Option<Vec<u8>>>
     Ok(Some(unpadded[JIT_UNSEALED_MAGIC.len()..].to_vec()))
 }
 
-/// Computes a symmetric, human-comparable 8-digit pairing/safety verification code (`XXXX-XXXX`).
+/// Number of five-digit groups in a safety number.
+pub const SAFETY_NUMBER_GROUPS: usize = 6;
+
+/// Derives the symmetric out-of-band safety number from two pinned `Root-Identity-Public-Keys`.
+///
+/// Six groups of five digits (about 100 bits) make it infeasible to grind a substitute root
+/// key that yields the same number, unlike the earlier 8-digit code (about 27 bits).
 #[must_use]
 pub fn compute_verification_code(pk_a: &[u8], pk_b: &[u8]) -> String {
     let (first, second) = if pk_a <= pk_b {
@@ -649,16 +655,26 @@ pub fn compute_verification_code(pk_a: &[u8], pk_b: &[u8]) -> String {
         (pk_b, pk_a)
     };
     let mut hasher = Sha512::new();
-    hasher.update(b"subrosa-verify-cnsa2-v2");
+    hasher.update(b"subrosa-verify-cnsa2-v3");
     hasher.update((first.len() as u64).to_be_bytes());
     hasher.update(first);
     hasher.update((second.len() as u64).to_be_bytes());
     hasher.update(second);
     let digest = hasher.finalize();
 
-    let hi = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
-    let lo = u32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]) % 10_000;
-    format!("{hi:04}-{lo:04}")
+    digest
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .take(SAFETY_NUMBER_GROUPS)
+        .map(|chunk| {
+            let value = chunk
+                .iter()
+                .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+            format!("{:05}", value % 100_000)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Constant-time comparison for manual verification codes.
@@ -750,9 +766,11 @@ mod tests {
         let code_ab = compute_verification_code(&[1, 2, 3], &[4, 5, 6]);
         let code_ba = compute_verification_code(&[4, 5, 6], &[1, 2, 3]);
         assert_eq!(code_ab, code_ba);
-        assert_eq!(code_ab.len(), 9);
+        assert_eq!(code_ab.len(), SAFETY_NUMBER_GROUPS * 6 - 1);
+        assert_eq!(code_ab.split(' ').count(), SAFETY_NUMBER_GROUPS);
+        assert!(code_ab.split(' ').all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_digit())));
         assert!(verify_code_constant_time(&code_ab, &code_ba));
-        assert!(!verify_code_constant_time(&code_ab, "0000-0000"));
+        assert!(!verify_code_constant_time(&code_ab, "00000 00000 00000 00000 00000 00000"));
         Ok(())
     }
 

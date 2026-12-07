@@ -269,7 +269,7 @@ void main() {
         state: 'active',
         trustState: 'unverified',
         memberCount: 2,
-        safetyCode: '1234 5678',
+        safetyCode: '12345 67890 12345 67890 12345 67890',
         safetyEmojis: '🦊 🌲 🛡️ 🚀',
       );
 

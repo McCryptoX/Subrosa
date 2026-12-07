@@ -1026,7 +1026,8 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
             children: <Widget>[
               if (!_isGroup) ...<Widget>[
                 const Text(
-                  'Vergleiche diesen Fingerprint über einen unabhängigen Kanal mit deinem Gegenüber:',
+                  'Vergleicht diese Sicherheitsnummer über einen unabhängigen Kanal, '
+                  'am besten persönlich oder per Anruf. Alle 30 Ziffern müssen übereinstimmen.',
                 ),
                 const SizedBox(height: 14),
                 Container(
@@ -1038,11 +1039,13 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
                   child: Column(
                     children: <Widget>[
                       SelectableText(
-                        widget.conversation.safetyCode ?? '---- ----',
+                        formatSafetyNumber(widget.conversation.safetyCode),
+                        textAlign: TextAlign.center,
                         style: const TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 26,
-                          letterSpacing: 3,
+                          fontSize: 22,
+                          height: 1.4,
+                          letterSpacing: 2,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -1051,6 +1054,12 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
                         SelectableText(
                           widget.conversation.safetyEmojis!,
                           style: const TextStyle(fontSize: 24, letterSpacing: 6),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Die Symbole sind nur eine schnelle Vorschau. Entscheidend ist die Nummer.',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodySmall,
                         ),
                       ],
                     ],
@@ -1104,7 +1113,7 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
                                 ),
                                 if (!member.isSelf && member.safetyCode != null)
                                   Text(
-                                    '${member.safetyCode}  ${member.safetyEmojis ?? ''}',
+                                    '${formatSafetyNumber(member.safetyCode)}\n${member.safetyEmojis ?? ''}',
                                     style: Theme.of(context)
                                         .textTheme
                                         .bodySmall
@@ -2305,4 +2314,16 @@ String _cleanError(Object err) {
     text = text.substring('AnyhowException('.length, text.length - 1).trim();
   }
   return text;
+}
+
+/// Shows a safety number as two lines of three five-digit groups.
+String formatSafetyNumber(String? code) {
+  if (code == null || code.isEmpty) {
+    return '----- ----- -----\n----- ----- -----';
+  }
+  final List<String> groups = code.split(' ');
+  if (groups.length != 6) {
+    return code;
+  }
+  return '${groups.sublist(0, 3).join(' ')}\n${groups.sublist(3).join(' ')}';
 }

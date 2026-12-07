@@ -236,8 +236,8 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedConversationId = added.conversationId;
       _bannerMessage =
-          'Chat mit ${added.contactName} gestartet. Vergleicht den Sicherheits-Code '
-          '${added.safetyCode} über einen zweiten Kanal (persönlich oder per Anruf), '
+          'Chat mit ${added.contactName} gestartet. Vergleicht die Sicherheitsnummer '
+          '(unter „Sicherheitsnummer“ im Chat) über einen zweiten Kanal, persönlich oder per Anruf, '
           'bevor ihr den Kontakt als verifiziert markiert.';
     });
     await _refreshAll();
@@ -808,7 +808,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 label: Text(
                   conversation.uiKind == 'group'
                       ? 'Details & Sicherheit'
-                      : 'Sicherheits-Code',
+                      : 'Sicherheitsnummer',
                 ),
               ),
               const SizedBox(width: 8),

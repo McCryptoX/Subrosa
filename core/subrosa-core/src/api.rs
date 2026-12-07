@@ -90,7 +90,7 @@ pub struct ConversationDto {
     pub trust_state: String,
     /// Number of distinct active accounts participating in this conversation (including self).
     pub member_count: u32,
-    /// Out-of-band 8-digit safety verification code if a peer account is present.
+    /// Out-of-band 30-digit safety number if a peer account is present.
     pub safety_code: Option<String>,
     /// Out-of-band 4-emoji fingerprint derived from pinned root keys.
     pub safety_emojis: Option<String>,
@@ -179,7 +179,7 @@ pub struct GroupMemberDto {
     pub is_self: bool,
     /// Verification state (`verified`, `unverified`, `blocked`).
     pub trust_state: String,
-    /// Symmetric 8-digit verification code with this peer (`None` for self).
+    /// Symmetric 30-digit safety number with this peer (`None` for self).
     pub safety_code: Option<String>,
     /// Symmetric 4-emoji verification fingerprint with this peer (`None` for self).
     pub safety_emojis: Option<String>,
@@ -192,7 +192,7 @@ pub struct ContactAddedDto {
     pub conversation_id: String,
     /// Imported contact display name.
     pub contact_name: String,
-    /// Symmetric 8-digit out-of-band verification code.
+    /// Symmetric 30-digit out-of-band safety number.
     pub safety_code: String,
 }
 
