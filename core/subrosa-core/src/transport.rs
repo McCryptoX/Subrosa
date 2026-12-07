@@ -770,14 +770,20 @@ pub struct SubrosaTransport {
     client: Arc<TorClient<PreferredRuntime>>,
     onion_service: Arc<RunningOnionService>,
     local_endpoint: EndpointHandle,
-    reachability: Arc<RwLock<ReachabilityState>>,
     telemetry: SharedTelemetry,
     listener_task: JoinHandle<()>,
     status_watcher_task: JoinHandle<()>,
-    bootstrap_watcher_task: JoinHandle<()>,
     keepalive_task: JoinHandle<()>,
-    proxy_adapter_task: Option<JoinHandle<()>>,
+    _proxy_adapter_task: Option<ProxyAdapterTask>,
     invite_service: Mutex<Option<ActiveInviteService>>,
+}
+
+struct ProxyAdapterTask(JoinHandle<()>);
+
+impl Drop for ProxyAdapterTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl fmt::Debug for SubrosaTransport {
@@ -792,11 +798,7 @@ impl Drop for SubrosaTransport {
     fn drop(&mut self) {
         self.listener_task.abort();
         self.status_watcher_task.abort();
-        self.bootstrap_watcher_task.abort();
         self.keepalive_task.abort();
-        if let Some(ref task) = self.proxy_adapter_task {
-            task.abort();
-        }
         if let Ok(mut guard) = self.invite_service.try_lock()
             && let Some(active) = guard.take()
         {
@@ -929,7 +931,7 @@ impl SubrosaTransport {
                 username: None,
                 password: None,
             });
-            (adapted, Some(task))
+            (adapted, Some(ProxyAdapterTask(task)))
         } else {
             (cfg.clone(), None)
         };
@@ -942,10 +944,13 @@ impl SubrosaTransport {
             .await
             .map_err(|e| SubrosaError::Transport(format!("bootstrap failed: {e}")))?;
 
-        let bootstrap_watcher_task = spawn_bootstrap_watcher(&client, Arc::clone(&telemetry));
-        if let Err(err) = client.bootstrap().await {
-            bootstrap_watcher_task.abort();
-            return Err(SubrosaError::Transport(format!("bootstrap failed: {err}")));
+        tokio::select! {
+            result = client.bootstrap() => {
+                result.map_err(|err| SubrosaError::Transport(format!("bootstrap failed: {err}")))?;
+            }
+            () = watch_bootstrap_progress(&client, &telemetry) => {
+                return Err(SubrosaError::Transport("bootstrap status stream closed".into()));
+            }
         }
 
         {
@@ -1015,15 +1020,11 @@ impl SubrosaTransport {
             .ok_or_else(|| SubrosaError::Transport("missing generated onion address".into()))?;
         let local_endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
 
-        let reachability = Arc::new(RwLock::new(ReachabilityState::Bootstrapping));
-        {
-            let mut guard = telemetry.write().await;
-            guard.main_endpoint_state = Some(ReachabilityState::Bootstrapping);
-        }
-        let status_watcher_task = spawn_main_status_watcher(
-            Arc::clone(&onion_service),
-            Arc::clone(&reachability),
+        telemetry.write().await.main_endpoint_state = Some(ReachabilityState::Bootstrapping);
+        let status_watcher_task = spawn_endpoint_status_watcher(
+            &onion_service,
             Arc::clone(&telemetry),
+            EndpointRole::Main,
         );
         let listener_task =
             spawn_inbound_listener(rend_requests, incoming_tx, Arc::clone(&telemetry), false);
@@ -1033,20 +1034,22 @@ impl SubrosaTransport {
             client,
             onion_service,
             local_endpoint,
-            reachability,
             telemetry,
             listener_task,
             status_watcher_task,
-            bootstrap_watcher_task,
             keepalive_task,
-            proxy_adapter_task,
+            _proxy_adapter_task: proxy_adapter_task,
             invite_service: Mutex::new(None),
         })
     }
 
     /// Returns the current 3-stage reachability state of the local Onion Service.
     pub async fn reachability_state(&self) -> ReachabilityState {
-        *self.reachability.read().await
+        self.telemetry
+            .read()
+            .await
+            .main_endpoint_state
+            .unwrap_or(ReachabilityState::Bootstrapping)
     }
 
     /// Ensures a dedicated rotatable invite Onion Service is running and returns its `.onion` handle.
@@ -1117,8 +1120,10 @@ impl SubrosaTransport {
         if let Some(old) = guard.take() {
             old.listener_task.abort();
             old.status_watcher_task.abort();
+            let _ = old.status_watcher_task.await;
             drop(old.onion_service);
         }
+        self.telemetry.write().await.invite_endpoint_state = None;
         let (ex_tx, mut ex_rx) = mpsc::channel::<InviteStreamExchange>(32);
         tokio::spawn(async move {
             while let Some((frame, reply_tx)) = ex_rx.recv().await {
@@ -1164,7 +1169,7 @@ impl SubrosaTransport {
         let endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
 
         let status_watcher_task =
-            spawn_invite_status_watcher(Arc::clone(&svc), Arc::clone(&self.telemetry));
+            spawn_endpoint_status_watcher(&svc, Arc::clone(&self.telemetry), EndpointRole::Invite);
         let listener_task = spawn_invite_exchange_listener(
             Box::pin(handle_rend_requests(rend_reqs)),
             incoming_invite_tx,
@@ -1336,34 +1341,32 @@ impl SubrosaTransport {
     }
 }
 
-fn spawn_bootstrap_watcher(
+async fn watch_bootstrap_progress(
     client: &TorClient<PreferredRuntime>,
-    telemetry: SharedTelemetry,
-) -> JoinHandle<()> {
+    telemetry: &SharedTelemetry,
+) {
     let mut events = client.bootstrap_events();
-    tokio::spawn(async move {
-        let mut last_pct: u8 = 0;
-        let mut last_blocked: Option<String> = None;
-        while let Some(status) = events.next().await {
-            let pct = frac_to_percent(status.as_frac());
+    let mut last_pct: u8 = 0;
+    let mut last_blocked: Option<String> = None;
+    while let Some(status) = events.next().await {
+        let pct = frac_to_percent(status.as_frac());
+        let blocked = status.blocked().and_then(|b| map_blockage_hint(&b.kind()));
+        let mut guard = telemetry.write().await;
+        guard.bootstrap_percent = pct.max(guard.bootstrap_percent);
+        guard.bootstrap_phase = phase_label_for_percent(guard.bootstrap_percent).into();
+        guard.blocked_hint.clone_from(&blocked);
+        if pct >= last_pct.saturating_add(25) && pct < 100 {
+            last_pct = pct;
             let phase = phase_label_for_percent(pct);
-            let blocked = status.blocked().and_then(|b| map_blockage_hint(&b.kind()));
-            let mut guard = telemetry.write().await;
-            guard.bootstrap_percent = pct.max(guard.bootstrap_percent);
-            guard.bootstrap_phase = phase.into();
-            guard.blocked_hint.clone_from(&blocked);
-            if pct >= last_pct.saturating_add(25) && pct < 100 {
-                last_pct = pct;
-                guard.push_event("phase", format!("{phase} ({pct} %)"));
-            }
-            if let Some(ref b) = blocked
-                && last_blocked.as_deref() != Some(b.as_str())
-            {
-                last_blocked = Some(b.clone());
-                guard.push_event("warn", b.clone());
-            }
+            guard.push_event("phase", format!("{phase} ({pct} %)"));
         }
-    })
+        if let Some(ref hint) = blocked
+            && last_blocked.as_ref() != Some(hint)
+        {
+            guard.push_event("warn", hint.clone());
+        }
+        last_blocked = blocked;
+    }
 }
 
 fn spawn_cgnat_keepalive(client: Arc<TorClient<PreferredRuntime>>) -> JoinHandle<()> {
@@ -1377,102 +1380,53 @@ fn spawn_cgnat_keepalive(client: Arc<TorClient<PreferredRuntime>>) -> JoinHandle
     })
 }
 
-fn map_hs_state(state: State) -> ReachabilityState {
+fn map_hs_state(state: State, ever_published: bool) -> ReachabilityState {
     match state {
         State::Running | State::DegradedReachable => ReachabilityState::Published,
-        State::Recovering | State::DegradedUnreachable | State::Broken => {
-            ReachabilityState::DegradedRetry
-        }
-        _ => ReachabilityState::Bootstrapping,
+        State::Bootstrapping if !ever_published => ReachabilityState::Bootstrapping,
+        _ => ReachabilityState::DegradedRetry,
     }
 }
 
-fn spawn_main_status_watcher(
-    svc: Arc<RunningOnionService>,
-    reachability: Arc<RwLock<ReachabilityState>>,
-    telemetry: SharedTelemetry,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut events = svc.status_events();
-        let initial = map_hs_state(svc.status().state());
-        let mut prev: Option<ReachabilityState> = Some(initial);
-        let mut ever_published = initial == ReachabilityState::Published;
-        *reachability.write().await = initial;
-        {
-            let mut guard = telemetry.write().await;
-            guard.main_endpoint_state = Some(initial);
-            if initial == ReachabilityState::Published {
-                guard.push_event("info", "Haupt-Endpunkt veröffentlicht");
-            } else if initial == ReachabilityState::DegradedRetry {
-                guard.push_event("warn", "Haupt-Endpunkt regeneriert Schaltkreis…");
-            }
-        }
-
-        while let Some(status) = events.next().await {
-            let next = map_hs_state(status.state());
-            *reachability.write().await = next;
-            let mut guard = telemetry.write().await;
-            guard.main_endpoint_state = Some(next);
-            if prev != Some(next) {
-                prev = Some(next);
-                match next {
-                    ReachabilityState::Published => {
-                        let msg = if ever_published {
-                            "Haupt-Endpunkt wieder erreichbar"
-                        } else {
-                            ever_published = true;
-                            "Haupt-Endpunkt veröffentlicht"
-                        };
-                        guard.push_event("info", msg);
-                    }
-                    ReachabilityState::DegradedRetry => {
-                        guard.push_event("warn", "Haupt-Endpunkt regeneriert Schaltkreis…");
-                    }
-                    ReachabilityState::Bootstrapping => {}
-                }
-            }
-        }
-    })
+#[derive(Clone, Copy)]
+enum EndpointRole {
+    Main,
+    Invite,
 }
 
-fn spawn_invite_status_watcher(
-    svc: Arc<RunningOnionService>,
+fn spawn_endpoint_status_watcher(
+    svc: &RunningOnionService,
     telemetry: SharedTelemetry,
+    role: EndpointRole,
 ) -> JoinHandle<()> {
+    let mut statuses = svc.status_events();
     tokio::spawn(async move {
-        let mut events = svc.status_events();
-        let initial = map_hs_state(svc.status().state());
-        let mut prev: Option<ReachabilityState> = Some(initial);
-        let mut ever_published = initial == ReachabilityState::Published;
-        {
+        let name = match role {
+            EndpointRole::Main => "Haupt-Endpunkt",
+            EndpointRole::Invite => "Einladungs-Endpunkt",
+        };
+        let mut ever_published = false;
+        while let Some(status) = statuses.next().await {
+            let next = map_hs_state(status.state(), ever_published);
             let mut guard = telemetry.write().await;
-            guard.invite_endpoint_state = Some(initial);
-            if initial == ReachabilityState::Published {
-                guard.push_event("info", "Einladungs-Endpunkt veröffentlicht");
+            let current = match role {
+                EndpointRole::Main => &mut guard.main_endpoint_state,
+                EndpointRole::Invite => &mut guard.invite_endpoint_state,
+            };
+            if *current == Some(next) {
+                continue;
             }
-        }
-
-        while let Some(status) = events.next().await {
-            let next = map_hs_state(status.state());
-            let mut guard = telemetry.write().await;
-            guard.invite_endpoint_state = Some(next);
-            if prev != Some(next) {
-                prev = Some(next);
-                match next {
-                    ReachabilityState::Published => {
-                        let msg = if ever_published {
-                            "Einladungs-Endpunkt wieder erreichbar"
-                        } else {
-                            ever_published = true;
-                            "Einladungs-Endpunkt veröffentlicht"
-                        };
-                        guard.push_event("info", msg);
-                    }
-                    ReachabilityState::DegradedRetry => {
-                        guard.push_event("warn", "Einladungs-Endpunkt regeneriert Schaltkreis…");
-                    }
-                    ReachabilityState::Bootstrapping => {}
+            *current = Some(next);
+            match next {
+                ReachabilityState::Published => {
+                    let event = if ever_published { "wieder erreichbar" } else { "veröffentlicht" };
+                    guard.push_event("info", format!("{name} {event}"));
+                    ever_published = true;
                 }
+                ReachabilityState::DegradedRetry => {
+                    guard.push_event("warn", format!("{name} wird erneut veröffentlicht…"));
+                }
+                ReachabilityState::Bootstrapping => {}
             }
         }
     })
@@ -1838,26 +1792,36 @@ mod tests {
     }
 
     #[test]
-    fn map_hs_state_treats_degraded_reachable_as_published_and_recovering_as_retry() {
-        assert_eq!(map_hs_state(State::Running), ReachabilityState::Published);
+    fn published_endpoint_reports_recovery_when_arti_bootstraps_again() {
         assert_eq!(
-            map_hs_state(State::DegradedReachable),
+            map_hs_state(State::Bootstrapping, true),
+            ReachabilityState::DegradedRetry
+        );
+        assert_eq!(map_hs_state(State::Running, true), ReachabilityState::Published);
+        assert_eq!(map_hs_state(State::Shutdown, true), ReachabilityState::DegradedRetry);
+    }
+
+    #[test]
+    fn map_hs_state_treats_degraded_reachable_as_published_and_recovering_as_retry() {
+        assert_eq!(map_hs_state(State::Running, false), ReachabilityState::Published);
+        assert_eq!(
+            map_hs_state(State::DegradedReachable, false),
             ReachabilityState::Published
         );
         assert_eq!(
-            map_hs_state(State::Recovering),
+            map_hs_state(State::Recovering, false),
             ReachabilityState::DegradedRetry
         );
         assert_eq!(
-            map_hs_state(State::DegradedUnreachable),
+            map_hs_state(State::DegradedUnreachable, false),
             ReachabilityState::DegradedRetry
         );
         assert_eq!(
-            map_hs_state(State::Broken),
+            map_hs_state(State::Broken, false),
             ReachabilityState::DegradedRetry
         );
         assert_eq!(
-            map_hs_state(State::Bootstrapping),
+            map_hs_state(State::Bootstrapping, false),
             ReachabilityState::Bootstrapping
         );
     }

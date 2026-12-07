@@ -37,6 +37,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _sending = false;
   bool _syncing = false;
   bool _windowVisible = true;
+  int _refreshRequest = 0;
+  int _appliedRefresh = 0;
   String? _bannerMessage;
 
   @override
@@ -107,6 +109,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _refreshAll() async {
+    final int request = ++_refreshRequest;
     try {
       if (_windowVisible && _selectedConversationId != null) {
         await api.markConversationRead(
@@ -116,7 +119,8 @@ class _HomeScreenState extends State<HomeScreen> {
       api.ProfileStatusDto st =
           await api.getProfileStatus(dataDir: widget.dataDir);
       if (!st.unlocked) {
-        if (mounted) {
+        if (mounted && request > _appliedRefresh) {
+          _appliedRefresh = request;
           widget.onLocked();
         }
         return;
@@ -138,10 +142,11 @@ class _HomeScreenState extends State<HomeScreen> {
           ? await api.listMessages(conversationId: activeId)
           : <api.MessageDto>[];
 
-      if (!mounted) {
+      if (!mounted || request <= _appliedRefresh) {
         return;
       }
 
+      _appliedRefresh = request;
       setState(() {
         _status = st;
         _telemetry = telemetry;
@@ -529,7 +534,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final (String label, Color bg, Color fg) = switch (_status.networkState) {
       'online' => switch (_status.reachabilityState) {
           'degraded_retry' => (
-              'Degraded (versuche neu…)',
+              'Verbindung wird erneuert…',
               const Color(0xFF453214),
               const Color(0xFFFCD34D),
             ),

@@ -32,6 +32,8 @@ class _ConnectionMonitorDialogState extends State<_ConnectionMonitorDialog> {
   api.ConnectionTelemetryDto _telemetry = _emptyTelemetry();
   Timer? _pollTimer;
   bool _busy = false;
+  int _pollRequest = 0;
+  int _appliedPoll = 0;
   bool _syncing = false;
   String? _actionBanner;
 
@@ -52,12 +54,14 @@ class _ConnectionMonitorDialogState extends State<_ConnectionMonitorDialog> {
   }
 
   Future<void> _poll() async {
+    final int request = ++_pollRequest;
     try {
       final api.ConnectionTelemetryDto next =
           await api.getConnectionTelemetry();
-      if (!mounted) {
+      if (!mounted || request <= _appliedPoll) {
         return;
       }
+      _appliedPoll = request;
       setState(() => _telemetry = next);
     } catch (_) {
       // Keep the latest snapshot if a poll coincides with shutdown.
@@ -612,8 +616,8 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
               Icons.check_circle_outline,
             ),
           'degraded_retry' => (
-              'Degraded (versuche neu…)',
-              'Schaltkreis wird automatisch im Hintergrund erneuert',
+              'Verbindung wird erneuert…',
+              'Der Empfangs-Endpunkt wird im Hintergrund erneut veröffentlicht.',
               const Color(0xFFFCD34D),
               Icons.autorenew,
             ),

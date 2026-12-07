@@ -283,6 +283,7 @@ impl NetworkRuntimeState {
 struct GlobalSession {
     profile: Arc<Mutex<Option<UnlockedSession>>>,
     network: Arc<Mutex<NetworkRuntimeState>>,
+    network_lifecycle: Mutex<()>,
     flush_lock: Arc<Mutex<()>>,
     flush_notify: Arc<Notify>,
 }
@@ -293,6 +294,7 @@ fn session() -> &'static GlobalSession {
     GLOBAL_SESSION.get_or_init(|| GlobalSession {
         profile: Arc::new(Mutex::new(None)),
         network: Arc::new(Mutex::new(NetworkRuntimeState::offline())),
+        network_lifecycle: Mutex::new(()),
         flush_lock: Arc::new(Mutex::new(())),
         flush_notify: Arc::new(Notify::new()),
     })
@@ -494,6 +496,7 @@ pub async fn restore_account_from_backup(
 /// # Errors
 /// Never returns an error in normal operation.
 pub async fn lock_profile() -> std::result::Result<(), String> {
+    let _lifecycle = session().network_lifecycle.lock().await;
     stop_network_inner().await;
     let mut guard = session().profile.lock().await;
     *guard = None;
@@ -508,6 +511,7 @@ pub async fn lock_profile() -> std::result::Result<(), String> {
 /// # Errors
 /// Returns an error if the profile is locked or persisted network configuration is invalid.
 pub async fn start_network() -> std::result::Result<ProfileStatusDto, String> {
+    let _lifecycle = session().network_lifecycle.lock().await;
     let (net_cfg, onion_seed, state_dir, cache_dir, data_dir_str) = {
         let guard = session().profile.lock().await;
         let unlocked = guard
@@ -597,10 +601,14 @@ async fn start_transport_with_retry(
         Ok(t) => Some(Ok(t)),
         Err(first_err) => {
             warn!(error = %first_err, "overlay bootstrap failed; retrying once after pause");
-            telemetry
-                .write()
-                .await
-                .push_event("warn", "Startversuch wiederholt…");
+            {
+                let mut status = telemetry.write().await;
+                status.bootstrap_percent = 5;
+                status.bootstrap_phase = "Verbindungsaufbau wird wiederholt…".into();
+                status.connected_since_unix = None;
+                status.blocked_hint = None;
+                status.push_event("warn", "Startversuch wird wiederholt…");
+            }
             tokio::time::sleep(Duration::from_secs(3)).await;
             if session().network.lock().await.generation != generation {
                 return None;
@@ -776,6 +784,7 @@ fn spawn_network_loops(
 /// # Errors
 /// Never returns an error in normal operation.
 pub async fn stop_network() -> std::result::Result<ProfileStatusDto, String> {
+    let _lifecycle = session().network_lifecycle.lock().await;
     stop_network_inner().await;
     let data_dir = {
         let guard = session().profile.lock().await;
