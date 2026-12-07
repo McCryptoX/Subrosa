@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `flush_unlocked`, `flush_with_transport`, `list_conversation_dtos`, `list_message_dtos`, `network_config_from_dto`, `offline`, `resolve_invite_token_for_session`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_transport_with_retry`, `stop_network_inner`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `flush_unlocked`, `flush_with_transport`, `list_conversation_dtos`, `list_message_dtos`, `network_config_from_dto`, `offline`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Initializes `flutter_rust_bridge` runtime utilities once at process startup.
 void initBridgeRuntime() => RustLib.instance.api.crateApiInitBridgeRuntime();
@@ -80,6 +80,15 @@ Future<void> lockProfile() => RustLib.instance.api.crateApiLockProfile();
 Future<ProfileStatusDto> startNetwork() =>
     RustLib.instance.api.crateApiStartNetwork();
 
+/// Pauses delivery on path loss and resumes the active transport on return or wake.
+///
+/// # Errors
+/// Returns an error if the active settings or pending queue cannot be restored.
+Future<void> handleSystemNetworkChange({required bool available}) => RustLib
+    .instance
+    .api
+    .crateApiHandleSystemNetworkChange(available: available);
+
 /// Stops the overlay network node cleanly while keeping the profile unlocked offline.
 ///
 /// # Errors
@@ -95,12 +104,30 @@ Future<ProfileStatusDto> getProfileStatus({required String dataDir}) =>
 Future<ConnectionTelemetryDto> getConnectionTelemetry() =>
     RustLib.instance.api.crateApiGetConnectionTelemetry();
 
+/// Exports a local report limited to sanitized status, timestamps and lifecycle events.
+Future<String> connectionDiagnosticReport() =>
+    RustLib.instance.api.crateApiConnectionDiagnosticReport();
+
+/// Lists recent local invitations and their current status.
+///
+/// # Errors
+/// Returns an error when the profile is locked or storage fails.
+Future<List<InvitationStatusDto>> listInvitations() =>
+    RustLib.instance.api.crateApiListInvitations();
+
+/// Withdraws an unused local invitation.
+///
+/// # Errors
+/// Returns an error when the profile is locked or the invitation is no longer active.
+Future<void> revokeInvitation({required String inviteId}) =>
+    RustLib.instance.api.crateApiRevokeInvitation(inviteId: inviteId);
+
 /// Generates a Zero-Metadata, time-limited single-use `subrosa://inv2/...` token on a
 /// dedicated rotatable invite endpoint.
 ///
 /// # Errors
 /// Returns an error if the profile is locked or the network connection is not yet ready.
-Future<String> createOneTimeInvite({required int ttlHours}) =>
+Future<CreatedInvitationDto> createOneTimeInvite({required int ttlHours}) =>
     RustLib.instance.api.crateApiCreateOneTimeInvite(ttlHours: ttlHours);
 
 /// Fetches a compact single-use invitation, starts a direct chat, and triggers delivery.
@@ -273,6 +300,13 @@ Future<MessageDto> sendTextMessage({
   bodyText: bodyText,
 );
 
+/// Reopens exhausted transport retries for an outgoing message.
+///
+/// # Errors
+/// Returns an error when the queued message cannot be retried.
+Future<void> retryOutgoingMessage({required String messageId}) =>
+    RustLib.instance.api.crateApiRetryOutgoingMessage(messageId: messageId);
+
 /// Immediately flushes all due outbound queue entries when connected.
 ///
 /// # Errors
@@ -344,6 +378,12 @@ class ConnectionTelemetryDto {
   /// Main endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
   final String mainEndpointState;
 
+  /// When the current main endpoint state started, in Unix seconds.
+  final PlatformInt64? mainEndpointSinceUnix;
+
+  /// Sanitized description of the current main endpoint problem.
+  final String? mainEndpointProblem;
+
   /// Dedicated invite endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
   final String inviteEndpointState;
 
@@ -388,6 +428,8 @@ class ConnectionTelemetryDto {
     required this.bootstrapPercent,
     required this.bootstrapPhase,
     required this.mainEndpointState,
+    this.mainEndpointSinceUnix,
+    this.mainEndpointProblem,
     required this.inviteEndpointState,
     required this.transportMode,
     required this.proxyActive,
@@ -409,6 +451,8 @@ class ConnectionTelemetryDto {
       bootstrapPercent.hashCode ^
       bootstrapPhase.hashCode ^
       mainEndpointState.hashCode ^
+      mainEndpointSinceUnix.hashCode ^
+      mainEndpointProblem.hashCode ^
       inviteEndpointState.hashCode ^
       transportMode.hashCode ^
       proxyActive.hashCode ^
@@ -432,6 +476,8 @@ class ConnectionTelemetryDto {
           bootstrapPercent == other.bootstrapPercent &&
           bootstrapPhase == other.bootstrapPhase &&
           mainEndpointState == other.mainEndpointState &&
+          mainEndpointSinceUnix == other.mainEndpointSinceUnix &&
+          mainEndpointProblem == other.mainEndpointProblem &&
           inviteEndpointState == other.inviteEndpointState &&
           transportMode == other.transportMode &&
           proxyActive == other.proxyActive &&
@@ -547,6 +593,36 @@ class ConversationDto {
           safetyEmojis == other.safetyEmojis;
 }
 
+/// Newly issued compact invitation, returned only at creation time.
+class CreatedInvitationDto {
+  /// Shareable invitation token.
+  final String token;
+
+  /// Local invitation ID.
+  final String inviteId;
+
+  /// Expiration as Unix seconds.
+  final PlatformInt64 expiresAt;
+
+  const CreatedInvitationDto({
+    required this.token,
+    required this.inviteId,
+    required this.expiresAt,
+  });
+
+  @override
+  int get hashCode => token.hashCode ^ inviteId.hashCode ^ expiresAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CreatedInvitationDto &&
+          runtimeType == other.runtimeType &&
+          token == other.token &&
+          inviteId == other.inviteId &&
+          expiresAt == other.expiresAt;
+}
+
 /// Result returned when creating a 3+ person serverless group chat.
 class GroupCreatedDto {
   /// Created conversation ID.
@@ -629,6 +705,36 @@ class GroupMemberDto {
           safetyEmojis == other.safetyEmojis;
 }
 
+/// Local invitation metadata. The token and remote endpoint are excluded.
+class InvitationStatusDto {
+  /// Local invitation ID.
+  final String inviteId;
+
+  /// Expiration as Unix seconds.
+  final PlatformInt64 expiresAt;
+
+  /// Local state (active, used, expired or revoked).
+  final String state;
+
+  const InvitationStatusDto({
+    required this.inviteId,
+    required this.expiresAt,
+    required this.state,
+  });
+
+  @override
+  int get hashCode => inviteId.hashCode ^ expiresAt.hashCode ^ state.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InvitationStatusDto &&
+          runtimeType == other.runtimeType &&
+          inviteId == other.inviteId &&
+          expiresAt == other.expiresAt &&
+          state == other.state;
+}
+
 /// UI-safe text message DTO.
 class MessageDto {
   /// Unique message ID.
@@ -655,6 +761,9 @@ class MessageDto {
   /// Delivery state (`queued`, `sent`, `delivered`, `failed`, `paused_membership_changed`, `system_notice`).
   final String deliveryStatus;
 
+  /// Local queue detail for outgoing messages.
+  final String? deliveryDetail;
+
   /// Sender creation timestamp (Unix seconds).
   final PlatformInt64 createdAt;
 
@@ -673,6 +782,7 @@ class MessageDto {
     required this.isOutgoing,
     required this.bodyText,
     required this.deliveryStatus,
+    this.deliveryDetail,
     required this.createdAt,
     this.deliveredAt,
     this.readAt,
@@ -688,6 +798,7 @@ class MessageDto {
       isOutgoing.hashCode ^
       bodyText.hashCode ^
       deliveryStatus.hashCode ^
+      deliveryDetail.hashCode ^
       createdAt.hashCode ^
       deliveredAt.hashCode ^
       readAt.hashCode;
@@ -705,6 +816,7 @@ class MessageDto {
           isOutgoing == other.isOutgoing &&
           bodyText == other.bodyText &&
           deliveryStatus == other.deliveryStatus &&
+          deliveryDetail == other.deliveryDetail &&
           createdAt == other.createdAt &&
           deliveredAt == other.deliveredAt &&
           readAt == other.readAt;

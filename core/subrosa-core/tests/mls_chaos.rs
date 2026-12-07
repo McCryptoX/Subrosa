@@ -788,7 +788,7 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
         assert_eq!(deliver_targeted_only(&alice, &bob, Some("commit"))?, 1);
 
         // Carol's 2 completely unsent `queued` drafts MUST now be paused (`paused_membership_changed`)
-        // while Carol's 10 partially-delivered messages (`delivery_status == 'delivered'`) remain intact!
+        // while Carol's 10 partially-delivered messages (`delivery_status == 'sent'`) remain intact!
         let c_keep = carol
             .storage()
             .get_message(&draft_keep)?

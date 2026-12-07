@@ -227,6 +227,10 @@ pub fn finalize_outbound_batch(
     outcomes: &[(PreparedOutboundItem, OutboundAttemptResult)],
     now_unix: i64,
 ) -> Result<QueueBatchStats> {
+    let transaction = storage
+        .connection()
+        .unchecked_transaction()
+        .map_err(|err| crate::error::SubrosaError::Storage(err.to_string()))?;
     let mut stats = QueueBatchStats::default();
     for (item, outcome) in outcomes {
         stats.attempted += 1;
@@ -292,6 +296,9 @@ pub fn finalize_outbound_batch(
             }
         }
     }
+    transaction
+        .commit()
+        .map_err(|err| crate::error::SubrosaError::Storage(err.to_string()))?;
     Ok(stats)
 }
 

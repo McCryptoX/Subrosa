@@ -22,6 +22,8 @@ const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_identity_cert_
 const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_contact_device_cert.sql");
 const MIGRATION_0004_SQL: &str = include_str!("../migrations/0004_message_receipts.sql");
 
+const MIGRATION_0005_SQL: &str = include_str!("../migrations/0005_delivery_and_invite_status.sql");
+
 /// Serde JSON codec for `openmls_sqlite_storage`.
 #[derive(Debug, Default)]
 pub struct JsonCodec {}
@@ -487,6 +489,14 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
     }
     if !is_migration_applied(conn, 4)? {
         apply_sql_migration(conn, 4, MIGRATION_0004_SQL, false)?;
+    }
+    if !is_migration_applied(conn, 5)? {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        apply_sql_migration(&tx, 5, MIGRATION_0005_SQL, false)?;
+        tx.commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
     }
     Ok(())
 }
@@ -1089,7 +1099,7 @@ impl Storage {
                         mls_key_package_bytes, expires_at, consumed_at, created_at
                  FROM one_time_invites
                  WHERE invite_secret_hash = ?1
-                   AND consumed_at IS NULL
+                   AND consumed_at IS NULL AND revoked_at IS NULL
                    AND expires_at >= ?2;",
                 params![secret_hash, now_unix],
                 |r| {
@@ -1124,7 +1134,7 @@ impl Storage {
                         mls_key_package_bytes, expires_at, consumed_at, created_at
                  FROM one_time_invites
                  WHERE invite_secret_hash = ?1
-                   AND consumed_at IS NULL
+                   AND consumed_at IS NULL AND revoked_at IS NULL
                    AND expires_at >= ?2;",
                 params![secret_hash, now_unix],
                 |r| {
@@ -1151,7 +1161,7 @@ impl Storage {
             .execute(
                 "UPDATE one_time_invites
                  SET consumed_at = ?2
-                 WHERE invite_id = ?1 AND consumed_at IS NULL;",
+                 WHERE invite_id = ?1 AND consumed_at IS NULL AND revoked_at IS NULL;",
                 params![rec.invite_id, now_unix],
             )
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;
@@ -1172,7 +1182,7 @@ impl Storage {
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM one_time_invites
-                 WHERE consumed_at IS NULL AND expires_at >= ?1;",
+                 WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1;",
                 params![now_unix],
                 |r| r.get(0),
             )
@@ -1180,18 +1190,52 @@ impl Storage {
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
-    /// Deletes expired or already-consumed one-time invite records.
+    /// Drops invitation history seven days after expiration.
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
     pub fn prune_expired_invites(&self, now_unix: i64) -> Result<()> {
         self.conn
             .execute(
-                "DELETE FROM one_time_invites WHERE consumed_at IS NOT NULL OR expires_at < ?1;",
-                params![now_unix],
+                "DELETE FROM one_time_invites WHERE expires_at < ?1;",
+                params![now_unix.saturating_sub(7 * 86_400)],
             )
-            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         Ok(())
+    }
+
+    pub(crate) fn list_invite_statuses(&self, now: i64) -> Result<Vec<(String, i64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT invite_id, expires_at,
+                 CASE
+                     WHEN revoked_at IS NOT NULL THEN 'revoked'
+                     WHEN consumed_at IS NOT NULL THEN 'used'
+                     WHEN expires_at < ?1 THEN 'expired'
+                     ELSE 'active'
+                 END
+             FROM one_time_invites
+             ORDER BY created_at DESC, invite_id DESC;",
+            )
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        let rows = stmt
+            .query_map(params![now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))
+    }
+
+    pub(crate) fn revoke_invitation(&self, invite_id: &str, now: i64) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE one_time_invites
+             SET revoked_at = ?2
+             WHERE invite_id = ?1 AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at >= ?2;",
+            params![invite_id, now],
+        ).map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        Ok(affected == 1)
     }
 
     /// Creates or updates a group-first conversation record.
@@ -1414,6 +1458,33 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn received_wire_digest(&self, message_id: &str) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT inbound_wire_digest FROM messages WHERE message_id = ?1;",
+                params![message_id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|err| SubrosaError::Storage(err.to_string()))
+    }
+
+    pub(crate) fn record_received_wire_digest(
+        &self,
+        message_id: &str,
+        digest: &[u8],
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE messages SET inbound_wire_digest = ?2
+             WHERE message_id = ?1 AND inbound_wire_digest IS NULL;",
+                params![message_id, digest],
+            )
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        Ok(())
+    }
+
     /// Deletes a conversation row (cascading to messages, queue, members, and epoch state).
     ///
     /// # Errors
@@ -1522,7 +1593,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Marks an outgoing message as delivered and records the first ACK timestamp.
+    /// Records the first ACK and confirms full delivery when all queued recipients have acknowledged.
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
@@ -1530,7 +1601,15 @@ impl Storage {
         self.conn
             .execute(
                 "UPDATE messages
-                 SET delivery_status = 'delivered',
+                 SET delivery_status = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM outbound_queue WHERE related_message_id = ?1 AND state = 'failed_permanent'
+                        ) THEN 'failed'
+                        WHEN EXISTS (
+                            SELECT 1 FROM outbound_queue WHERE related_message_id = ?1 AND state IN ('pending', 'in_flight')
+                        ) THEN 'sent'
+                        ELSE 'delivered'
+                     END,
                      delivered_at = COALESCE(delivered_at, ?2)
                  WHERE message_id = ?1;",
                 params![message_id, delivered_at],
@@ -1783,7 +1862,7 @@ impl Storage {
             .execute(
                 "UPDATE messages
                  SET delivery_status = 'paused_membership_changed'
-                 WHERE conversation_id = ?1 AND delivery_status = 'queued';",
+                 WHERE conversation_id = ?1 AND delivery_status = 'queued' AND delivered_at IS NULL;",
                 params![conversation_id],
             )
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;
@@ -1947,6 +2026,65 @@ impl Storage {
             )
             .map_err(|err| SubrosaError::Storage(err.to_string()))?;
         Ok(())
+    }
+
+    pub(crate) fn outbound_delivery_details(
+        &self,
+        conversation_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT related_message_id,
+                 CASE
+                     WHEN MAX(state = 'pending' AND last_error_code = 'transport_unreachable') = 1
+                         THEN 'waiting_for_peer'
+                     WHEN MAX(state IN ('pending', 'in_flight')) = 1 THEN 'stored_locally'
+                     WHEN MAX(state = 'failed_permanent' AND last_error_code = 'transport_unreachable') = 1
+                         THEN 'retry_available'
+                     ELSE 'failed'
+                 END
+             FROM outbound_queue
+             WHERE conversation_id = ?1 AND related_message_id IS NOT NULL AND state <> 'acked'
+             GROUP BY related_message_id;",
+        ).map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))
+    }
+
+    pub(crate) fn retry_failed_outbound(&self, message_id: &str, now: i64) -> Result<bool> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        let affected = self.conn.execute(
+            "UPDATE outbound_queue
+             SET state = 'pending', attempt_count = 0, next_retry_at = ?2,
+                 updated_at = ?2, last_error_code = NULL
+             WHERE related_message_id = ?1 AND state = 'failed_permanent'
+                 AND last_error_code = 'transport_unreachable'
+                 AND EXISTS (SELECT 1 FROM messages WHERE message_id = ?1 AND delivery_status = 'failed')
+                 AND EXISTS (SELECT 1 FROM conversation_members
+                     WHERE conversation_id = outbound_queue.conversation_id
+                         AND device_id = outbound_queue.target_device_id AND membership_state = 'active');",
+            params![message_id, now],
+        ).map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        if affected > 0 {
+            self.conn
+                .execute(
+                    "UPDATE messages SET delivery_status = CASE
+                     WHEN delivered_at IS NULL THEN 'queued' ELSE 'sent' END
+                 WHERE message_id = ?1;",
+                    params![message_id],
+                )
+                .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        Ok(affected > 0)
     }
 
     /// Counts all outbound queue items not yet acknowledged or permanently failed.

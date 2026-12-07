@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/services.dart';
+
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
@@ -385,8 +387,10 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         _buildCircuitHero(t),
-        const SizedBox(height: 10),
-        _buildReachabilityBanner(t),
+        if (t.networkState == 'offline') ...<Widget>[
+          const SizedBox(height: 10),
+          _buildOfflineHint(t.pendingOutbound),
+        ],
         if (effectiveError != null && effectiveError.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
           Container(
@@ -434,20 +438,13 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
 
   Widget _buildCircuitHero(api.ConnectionTelemetryDto t) {
     final (String badgeText, Color accentColor) = switch (t.networkState) {
-      'online' => switch (t.mainEndpointState) {
-          'published' => ('SCHALTKREIS AKTIV', const Color(0xFF34D399)),
-          'degraded_retry' => (
-              'EMPFANG WIRD ERNEUERT',
-              const Color(0xFFFCD34D),
-            ),
-          _ => ('ENDPUNKT WIRD VERÖFFENTLICHT', const Color(0xFFFCD34D)),
-        },
+      'online' => ('Online', const Color(0xFF34D399)),
       'connecting' => (
-          'AUFBAU LÄUFT · ${t.bootstrapPercent} %',
-          const Color(0xFFFCD34D),
+          'Verbinde… · ${t.bootstrapPercent} %',
+          const Color(0xFF93C5FD),
         ),
-      'error' => ('VERBINDUNGSFEHLER', const Color(0xFFF87171)),
-      _ => ('OFFLINE', const Color(0xFF9CA3AF)),
+      'error' => ('Verbindungsfehler', const Color(0xFFF87171)),
+      _ => ('Offline', const Color(0xFF9CA3AF)),
     };
 
     return Container(
@@ -533,7 +530,7 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
               alignment: WrapAlignment.center,
               children: <Widget>[
                 _LayerTag(icon: Icons.alt_route, label: '3-Hop-Routing'),
-                _LayerTag(icon: Icons.view_module, label: '16–24 KB Raster'),
+                _LayerTag(icon: Icons.view_module, label: '40 KiB Grundklasse'),
                 _LayerTag(icon: Icons.shield_outlined, label: 'CNSA 2.0 · BSI'),
                 _LayerTag(icon: Icons.public_off, label: 'Kein Clearnet'),
               ],
@@ -547,8 +544,8 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
   Widget _buildKpiGrid(api.ConnectionTelemetryDto t) {
     final String mainLabel = _endpointLabel(t.mainEndpointState);
     final String inviteLabel = _endpointLabel(t.inviteEndpointState);
-    final BigInt kbSent = t.bytesSentPadded ~/ BigInt.from(1024);
-    final BigInt kbRx = t.bytesReceivedPadded ~/ BigInt.from(1024);
+    final BigInt kibSent = t.bytesSentPadded ~/ BigInt.from(1024);
+    final BigInt kibRx = t.bytesReceivedPadded ~/ BigInt.from(1024);
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
@@ -563,32 +560,43 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
               width: width,
               child: _KpiCard(
                 icon: Icons.rocket_launch_outlined,
-                title: 'Bootstrap & Transport',
+                title: 'Verbindungsaufbau',
                 accent: const Color(0xFF34D399),
-                primaryValue: '${t.bootstrapPercent} %',
+                primaryValue: t.networkState == 'online'
+                    ? 'Netzwerk bereit'
+                    : '${t.bootstrapPercent} %',
                 subtitle: t.bootstrapPhase,
                 progress: (t.bootstrapPercent.clamp(0, 100)) / 100.0,
-                trailingText: _formatTransportMode(t),
+                trailingText: t.networkState == 'online'
+                    ? _formatUptime(t.connectedSinceUnix)
+                    : null,
               ),
             ),
             SizedBox(
               width: width,
               child: _KpiCard(
                 icon: Icons.hub_outlined,
-                title: 'Erreichbarkeit & Endpunkte',
-                accent: const Color(0xFF6EE7B7),
-                primaryValue: 'Haupt: $mainLabel',
-                subtitle: 'Einladung: $inviteLabel',
-                trailingText: _formatUptime(t.connectedSinceUnix),
+                title: 'Empfang',
+                accent: const Color(0xFF94A39B),
+                primaryValue: 'Chats: $mainLabel',
+                subtitleMaxLines: 5,
+                subtitle: <String>[
+                  'Einladungen: $inviteLabel',
+                  if (t.mainEndpointState == 'degraded_retry') ...<String>[
+                    if (_formatElapsed(t.mainEndpointSinceUnix) case final String since)
+                      'Eingeschränkt seit $since',
+                    if (t.mainEndpointProblem case final String reason) reason,
+                  ],
+                ].join('\n'),
               ),
             ),
             SizedBox(
               width: width,
               child: _KpiCard(
                 icon: Icons.swap_vert_circle_outlined,
-                title: 'Datenverkehr (4-KB-Raster)',
+                title: 'Datenverkehr',
                 accent: const Color(0xFF60A5FA),
-                primaryValue: '↑ $kbSent KB   ↓ $kbRx KB',
+                primaryValue: '↑ $kibSent KiB   ↓ $kibRx KiB',
                 subtitle:
                     '${t.framesSent} gesendet · ${t.framesReceived} empfangen',
               ),
@@ -612,44 +620,11 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
     );
   }
 
-  Widget _buildReachabilityBanner(api.ConnectionTelemetryDto t) {
-    final (String headline, String detail, Color color, IconData icon) =
-        switch (t.networkState) {
-      'online' => switch (t.mainEndpointState) {
-          'published' => (
-              'Online',
-              'Empfangsbereit für Einladungen & direkte Nachrichten',
-              const Color(0xFF34D399),
-              Icons.check_circle_outline,
-            ),
-          'degraded_retry' => (
-              'Verbindung wird erneuert…',
-              'Der Empfangs-Endpunkt wird im Hintergrund erneut veröffentlicht.',
-              const Color(0xFFFCD34D),
-              Icons.autorenew,
-            ),
-          _ => (
-              'Bootstrapping',
-              'Empfangs-Endpunkt wird im Netzwerk veröffentlicht (${t.bootstrapPercent} %)',
-              const Color(0xFFFCD34D),
-              Icons.hourglass_top_rounded,
-            ),
-        },
-      'connecting' => (
-          'Bootstrapping',
-          '${t.bootstrapPhase} (${t.bootstrapPercent} %)',
-          const Color(0xFFFCD34D),
-          Icons.hourglass_top_rounded,
-        ),
-      _ => (
-          'Offline – manuell synchronisieren',
-          t.pendingOutbound > 0
-              ? '${t.pendingOutbound} Nachricht(en) warten lokal verschlüsselt auf Verbindung'
-              : 'Klicke auf „Synchronisieren“ oder „Verbinden“, um erreichbar zu sein',
-          const Color(0xFF9CA3AF),
-          Icons.cloud_off_outlined,
-        ),
-    };
+  Widget _buildOfflineHint(int pendingOutbound) {
+    const Color color = Color(0xFF9CA3AF);
+    final String detail = pendingOutbound > 0
+        ? '$pendingOutbound Nachricht(en) warten lokal verschlüsselt auf Verbindung'
+        : 'Klicke auf „Synchronisieren“ oder „Verbinden“, um erreichbar zu sein';
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -660,14 +635,14 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
       ),
       child: Row(
         children: <Widget>[
-          Icon(icon, size: 17, color: color),
+          const Icon(Icons.cloud_off_outlined, size: 17, color: color),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  headline,
+                const Text(
+                  'Offline – manuell synchronisieren',
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
@@ -689,6 +664,21 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
     );
   }
 
+  Future<void> _copyDiagnosticReport() async {
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      final String report = await api.connectionDiagnosticReport();
+      await Clipboard.setData(ClipboardData(text: report));
+      if (mounted) {
+        messenger?.showSnackBar(const SnackBar(content: Text('Diagnosebericht kopiert.')));
+      }
+    } catch (_) {
+      if (mounted) {
+        messenger?.showSnackBar(const SnackBar(content: Text('Diagnosebericht konnte nicht kopiert werden.')));
+      }
+    }
+  }
+
   Widget _buildEventConsole(api.ConnectionTelemetryDto t) {
     final List<api.ConnectionEventDto> items =
         t.events.reversed.take(10).toList(growable: false);
@@ -703,17 +693,22 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Row(
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
             children: <Widget>[
-              Icon(Icons.terminal, size: 14, color: Color(0xFF6EE7B7)),
-              SizedBox(width: 6),
-              Text(
-                'Live-Ereignisprotokoll',
+              const Text(
+                'Ereignisprotokoll',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
                   color: Color(0xFFA7F3D0),
                 ),
+              ),
+              TextButton.icon(
+                onPressed: _copyDiagnosticReport,
+                icon: const Icon(Icons.copy, size: 14),
+                label: const Text('Diagnosebericht kopieren'),
               ),
             ],
           ),
@@ -833,7 +828,7 @@ class _CircuitVisualizerPainter extends CustomPainter {
         : (isOnline
             ? const Color(0xFF34D399)
             : (isConnecting
-                ? const Color(0xFFFCD34D)
+                ? const Color(0xFF93C5FD)
                 : const Color(0xFF4B5E55)));
 
     // Radial ambient glow centered behind Hop 2 / Hop 3
@@ -958,12 +953,9 @@ class _CircuitVisualizerPainter extends CustomPainter {
       pMain,
       'Haupt-Endpunkt',
       active: mainOn,
-      color: telemetry.mainEndpointState == 'degraded_retry'
-          ? const Color(0xFFFCD34D)
-          : const Color(0xFF34D399),
+      color: const Color(0xFF34D399),
       radius: 9.5,
-      rotateArc: telemetry.mainEndpointState == 'bootstrapping' ||
-          telemetry.mainEndpointState == 'degraded_retry',
+      rotateArc: telemetry.mainEndpointState == 'bootstrapping',
     );
     _drawNode(
       canvas,
@@ -1131,7 +1123,7 @@ class _PulsingBeaconState extends State<_PulsingBeacon>
   Widget build(BuildContext context) {
     final Color color = switch (widget.networkState) {
       'online' => const Color(0xFF34D399),
-      'connecting' => const Color(0xFFFCD34D),
+      'connecting' => const Color(0xFF93C5FD),
       'error' => const Color(0xFFF87171),
       _ => const Color(0xFF9CA3AF),
     };
@@ -1244,6 +1236,7 @@ class _KpiCard extends StatelessWidget {
     required this.accent,
     required this.primaryValue,
     required this.subtitle,
+    this.subtitleMaxLines = 1,
     this.progress,
     this.trailingText,
   });
@@ -1253,6 +1246,7 @@ class _KpiCard extends StatelessWidget {
   final Color accent;
   final String primaryValue;
   final String subtitle;
+  final int subtitleMaxLines;
   final double? progress;
   final String? trailingText;
 
@@ -1308,7 +1302,7 @@ class _KpiCard extends StatelessWidget {
           const SizedBox(height: 3),
           Text(
             subtitle,
-            maxLines: 1,
+            maxLines: subtitleMaxLines,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 11.5, color: Color(0xFF8EA198)),
           ),
@@ -1380,33 +1374,38 @@ String _formatIdleSince(Object? lastActivity) {
 }
 
 String _endpointLabel(String state) => switch (state) {
-      'published' => 'Veröffentlicht',
-      'bootstrapping' => 'Veröffentliche…',
-      'degraded_retry' => 'Wiederverbindung…',
-      _ => 'Getrennt',
+      'published' => 'Bereit',
+      'bootstrapping' => 'Wird eingerichtet',
+      'degraded_retry' => 'Eingeschränkt',
+      _ => 'Nicht verfügbar',
     };
 
-String _formatUptime(Object? connectedSince) {
+String? _formatUptime(Object? connectedSince) {
+  final String? duration = _formatElapsed(connectedSince);
+  return duration == null ? null : 'Seit $duration';
+}
+
+String? _formatElapsed(Object? connectedSince) {
   if (connectedSince == null) {
-    return 'Offline';
+    return null;
   }
   final int sec = connectedSince is int
       ? connectedSince
       : int.tryParse(connectedSince.toString()) ?? 0;
   if (sec <= 0) {
-    return 'Offline';
+    return null;
   }
   final int nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final int diff = (nowSec - sec).clamp(0, 86400 * 30);
   if (diff < 60) {
-    return '${diff}s aktiv';
+    return '$diff s';
   }
   final int mins = diff ~/ 60;
   if (mins < 60) {
-    return '${mins}m aktiv';
+    return '$mins min';
   }
   final int hours = mins ~/ 60;
-  return '${hours}h ${mins % 60}m';
+  return '$hours h ${mins % 60} min';
 }
 
 String _formatHms(int unixSeconds) {

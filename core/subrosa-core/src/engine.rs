@@ -10,6 +10,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use rand::Rng;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512_256};
 use tracing::info;
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -1143,6 +1144,15 @@ impl SubrosaEngine {
         invite_endpoint: &EndpointHandle,
         ttl_secs: i64,
     ) -> Result<String> {
+        let (token, _, _) = self.issue_compact_invite(invite_endpoint, ttl_secs)?;
+        Ok(token)
+    }
+
+    pub(crate) fn issue_compact_invite(
+        &mut self,
+        invite_endpoint: &EndpointHandle,
+        ttl_secs: i64,
+    ) -> Result<(String, String, i64)> {
         self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let (_, _, kp_bytes) = MlsService::generate_identity_and_key_package(
@@ -1163,7 +1173,7 @@ impl SubrosaEngine {
 
         self.storage.prune_expired_invites(now)?;
         self.storage.insert_one_time_invite(&OneTimeInviteRecord {
-            invite_id,
+            invite_id: invite_id.clone(),
             invite_secret_hash: secret_hash.to_vec(),
             invite_endpoint: invite_endpoint.as_str().to_owned(),
             mls_key_package_bytes: kp_bytes,
@@ -1180,7 +1190,7 @@ impl SubrosaEngine {
             rk: URL_SAFE_NO_PAD.encode(root_pin),
             exp: expires_at,
         };
-        compact.encode_token()
+        Ok((compact.encode_token()?, invite_id, expires_at))
     }
 
     /// Builds an ephemeral PQ-protected [`InviteFetchRequest`] for a `subrosa://inv2/...` token.
@@ -2592,6 +2602,8 @@ impl SubrosaEngine {
     pub fn process_incoming_wire_frame(&self, frame: &[u8]) -> Result<InboundAction> {
         let mut plaintext_wire = self.open_outer_envelope(frame)?;
         let envelope = decode_wire(&plaintext_wire);
+        let digest = matches!(&envelope, Ok(WireEnvelope::ApplicationText { .. }))
+            .then(|| Sha512_256::digest(&plaintext_wire));
         plaintext_wire.zeroize();
         let envelope: WireEnvelope = envelope?;
 
@@ -2649,17 +2661,42 @@ impl SubrosaEngine {
                 mls_epoch,
                 epoch_authenticator_b64,
                 mls_ciphertext_b64,
-            } => self.handle_inbound_application_text(
-                &provider,
-                &conversation_id,
-                message_id,
-                sender_account_id,
-                sender_device_id,
-                mls_epoch,
-                &epoch_authenticator_b64,
-                &mls_ciphertext_b64,
-                now,
-            ),
+            } => {
+                let digest = digest.ok_or(SubrosaError::Serialization("missing text digest"))?;
+                if let Some(recorded) = self.storage.received_wire_digest(&message_id)? {
+                    if recorded.as_slice() == digest.as_slice() {
+                        return Ok(InboundAction::MessageReceived {
+                            conversation_id,
+                            message_id,
+                        });
+                    }
+                    return Err(SubrosaError::Serialization("conflicting message ID"));
+                }
+                let transaction = self
+                    .storage
+                    .connection()
+                    .unchecked_transaction()
+                    .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+                let action = self.handle_inbound_application_text(
+                    &provider,
+                    &conversation_id,
+                    message_id,
+                    sender_account_id,
+                    sender_device_id,
+                    mls_epoch,
+                    &epoch_authenticator_b64,
+                    &mls_ciphertext_b64,
+                    now,
+                )?;
+                if let InboundAction::MessageReceived { ref message_id, .. } = action {
+                    self.storage
+                        .record_received_wire_digest(message_id, &digest)?;
+                }
+                transaction
+                    .commit()
+                    .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+                Ok(action)
+            }
             WireEnvelope::TransportKeyUpdate {
                 version: 1,
                 sender_account_id,
@@ -3219,8 +3256,20 @@ impl SubrosaEngine {
             .map_err(|_| SubrosaError::Serialization("invalid mls ciphertext"))?;
         match MlsService::process_incoming(provider, &mut group, &mls_ct)? {
             ProcessedMlsEvent::ApplicationMessage {
-                plaintext, epoch, ..
+                plaintext,
+                epoch,
+                sender_identity,
             } => {
+                if sender_identity != sender_device_id.as_bytes()
+                    || self
+                        .storage
+                        .get_contact_device(&sender_device_id)?
+                        .is_none_or(|device| device.account_id != sender_account_id)
+                {
+                    return Err(SubrosaError::Mls(
+                        "message sender does not match MLS identity".into(),
+                    ));
+                }
                 let inner: MlsApplicationPayload = serde_json::from_slice(&plaintext)
                     .map_err(|_| SubrosaError::Serialization("invalid MLS application payload"))?;
                 if inner.v != 2 {
@@ -3246,6 +3295,9 @@ impl SubrosaEngine {
                         clean_name,
                         now,
                     );
+                }
+                if self.storage.get_message(&message_id)?.is_some() {
+                    return Err(SubrosaError::Serialization("conflicting message ID"));
                 }
                 self.storage.insert_message(&MessageRecord {
                     message_id: message_id.clone(),
@@ -3557,6 +3609,103 @@ mod tests {
     use super::*;
     use crate::identity::COMPACT_INVITE_PREFIX;
     use crate::keystore::{Argon2Params, Argon2idMasterPasswordProvider};
+
+    #[test]
+    fn lost_ack_is_recovered_by_resealing_the_original_queued_text() -> Result<()> {
+        use crate::queue::{
+            MAX_RETRY_ATTEMPTS, OutboundAttemptResult, finalize_outbound_batch,
+            prepare_due_outbound_batch,
+        };
+
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+        let message_id = alice.queue_text_message(&chat, "Einmal zustellen")?;
+        let now = current_unix_ts();
+        let initial = prepare_due_outbound_batch(alice.storage(), now, 1)?;
+        assert_eq!(initial.len(), 1);
+        assert!(matches!(
+            bob.process_incoming_wire_frame(&initial[0].padded_payload)?,
+            InboundAction::MessageReceived { .. }
+        ));
+
+        let mut attempt = initial[0].clone();
+        attempt.attempt_count = MAX_RETRY_ATTEMPTS - 1;
+        finalize_outbound_batch(
+            alice.storage(),
+            &[(
+                attempt,
+                OutboundAttemptResult::Transient("transport_unreachable"),
+            )],
+            now,
+        )?;
+        let details = alice.storage().outbound_delivery_details(&chat)?;
+        assert_eq!(
+            details.get(&message_id).map(String::as_str),
+            Some("retry_available")
+        );
+        assert!(alice.storage().retry_failed_outbound(&message_id, now)?);
+        assert!(!alice.storage().retry_failed_outbound(&message_id, now)?);
+        let retried = prepare_due_outbound_batch(alice.storage(), now, 1)?;
+        assert_eq!(retried.len(), 1);
+        assert_ne!(retried[0].padded_payload, initial[0].padded_payload);
+        assert!(matches!(
+            bob.process_incoming_wire_frame(&retried[0].padded_payload)?,
+            InboundAction::MessageReceived { .. }
+        ));
+        assert_eq!(bob.storage().list_messages(&chat)?.len(), 1);
+        finalize_outbound_batch(
+            alice.storage(),
+            &[(retried[0].clone(), OutboundAttemptResult::Acked)],
+            now,
+        )?;
+        assert_eq!(
+            alice
+                .storage()
+                .get_message(&message_id)?
+                .and_then(|msg| msg.delivered_at),
+            Some(now)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawing_an_invitation_stops_new_fetches_and_pending_acceptance() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, endpoint) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (token, invite_id, expiry) = bob.issue_compact_invite(&endpoint, 3600)?;
+        let now = current_unix_ts();
+        let (compact, _, ephemeral, request) =
+            SubrosaEngine::prepare_compact_invite_fetch(&token, now)?;
+        let InviteStreamReply::Payload(response) = bob.handle_incoming_invite_exchange(&request)?
+        else {
+            return Err(SubrosaError::Transport(
+                "expected invitation response".into(),
+            ));
+        };
+        let invite =
+            SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral, &response)?;
+        let (chat, _, _) = alice.accept_one_time_invite_and_start_chat(invite, None)?;
+        assert!(bob.storage().revoke_invitation(&invite_id, now)?);
+        assert!(!bob.storage().revoke_invitation(&invite_id, now)?);
+        assert_eq!(
+            bob.storage().list_invite_statuses(now)?,
+            vec![(invite_id, expiry, "revoked".into())]
+        );
+        assert_eq!(
+            bob.handle_incoming_invite_exchange(&request)?,
+            InviteStreamReply::SilentDrop
+        );
+        let items = alice.storage().list_due_outbound(i64::MAX)?;
+        assert_eq!(items.len(), 1);
+        assert!(!bob.process_incoming_invite_frame(&items[0].padded_payload)?);
+        assert!(bob.storage().get_conversation(&chat)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn fetched_invite_enables_two_way_reply_and_safety_code() -> Result<()> {

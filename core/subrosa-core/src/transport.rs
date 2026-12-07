@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -36,7 +36,10 @@ use tor_chanmgr::ProxyProtocol;
 use tor_config::BoolOrAuto;
 use tor_hscrypto::pk::{HsIdKey, HsIdKeypair};
 use tor_hsservice::{
-    RunningOnionService, config::OnionServiceConfigBuilder, handle_rend_requests, status::State,
+    RunningOnionService,
+    config::OnionServiceConfigBuilder,
+    handle_rend_requests,
+    status::{Problem, State},
 };
 use tor_llcrypto::pk::ed25519::{ExpandedKeypair, Keypair as TorEd25519Keypair};
 use tor_rtcompat::PreferredRuntime;
@@ -204,7 +207,7 @@ impl Default for NetworkConfig {
 
 /// Returns the default pluggable transport executable path if present:
 /// 1. Bundled inside macOS `.app` (`<exe>/../Resources/subrosa-pt`)
-/// 2. Sibling `subrosa-pt` next to executable
+/// 2. Sibling `subrosa-pt` (`subrosa-pt.exe` on Windows) next to the executable
 /// 3. Local developer install (`$HOME/.local/bin/lyrebird`)
 #[must_use]
 pub fn default_lyrebird_path() -> Option<PathBuf> {
@@ -215,7 +218,9 @@ pub fn default_lyrebird_path() -> Option<PathBuf> {
         if bundled.is_file() {
             return Some(bundled);
         }
-        let sibling = exe_dir.join("subrosa-pt");
+        let sibling = exe_dir
+            .join("subrosa-pt")
+            .with_extension(std::env::consts::EXE_EXTENSION);
         if sibling.is_file() {
             return Some(sibling);
         }
@@ -583,6 +588,10 @@ pub struct ConnectionTelemetryState {
     pub blocked_hint: Option<String>,
     /// Main endpoint reachability state.
     pub main_endpoint_state: Option<ReachabilityState>,
+    /// Starting time of the latest main endpoint state, in Unix seconds.
+    pub main_endpoint_since_unix: Option<i64>,
+    /// Allowlisted description of the main endpoint's current problem.
+    pub main_endpoint_problem: Option<&'static str>,
     /// Ephemeral invite endpoint reachability state.
     pub invite_endpoint_state: Option<ReachabilityState>,
     /// Unix timestamp when bootstrap finished.
@@ -618,6 +627,8 @@ impl ConnectionTelemetryState {
             bootstrap_phase: "Getrennt".into(),
             blocked_hint: None,
             main_endpoint_state: None,
+            main_endpoint_since_unix: None,
+            main_endpoint_problem: None,
             invite_endpoint_state: None,
             connected_since_unix: None,
             last_activity_unix: None,
@@ -650,10 +661,10 @@ impl ConnectionTelemetryState {
             .saturating_add(u64::try_from(padded_len).unwrap_or(0));
         self.last_roundtrip_ms = Some(rtt_ms);
         self.last_activity_unix = Some(current_unix_ts());
-        let kb = padded_len / 1024;
+        let kib = padded_len / 1024;
         self.push_event(
             "tx",
-            format!("{kb} KB verschlüsselt zugestellt ({rtt_ms} ms)"),
+            format!("{kib} KiB verschlüsselt zugestellt ({rtt_ms} ms)"),
         );
     }
 
@@ -664,11 +675,11 @@ impl ConnectionTelemetryState {
             .bytes_received_padded
             .saturating_add(u64::try_from(padded_len).unwrap_or(0));
         self.last_activity_unix = Some(current_unix_ts());
-        let kb = padded_len / 1024;
+        let kib = padded_len / 1024;
         let label = if is_invite {
-            format!("Einladungs-Anfrage empfangen ({kb} KB)")
+            format!("Einladungs-Anfrage empfangen ({kib} KiB)")
         } else {
-            format!("{kb} KB verschlüsselt empfangen")
+            format!("{kib} KiB verschlüsselt empfangen")
         };
         self.push_event("rx", label);
     }
@@ -691,9 +702,9 @@ fn phase_label_for_percent(pct: u8) -> &'static str {
     if pct >= 100 {
         "Verbindungskern bereit"
     } else if pct >= 60 {
-        "Baue 3-Hop-Schaltkreise auf…"
+        "Bereite Verbindung vor…"
     } else if pct >= 25 {
-        "Lade Netzwerk-Konsens…"
+        "Netzwerkdaten werden geladen…"
     } else if pct > 0 {
         "Verbinde mit Verzeichnisknoten…"
     } else {
@@ -773,6 +784,7 @@ pub struct SubrosaTransport {
     telemetry: SharedTelemetry,
     listener_task: JoinHandle<()>,
     status_watcher_task: JoinHandle<()>,
+    path_paused: Arc<AtomicBool>,
     keepalive_task: JoinHandle<()>,
     _proxy_adapter_task: Option<ProxyAdapterTask>,
     invite_service: Mutex<Option<ActiveInviteService>>,
@@ -959,7 +971,7 @@ impl SubrosaTransport {
             guard.bootstrap_phase = "Verbindungskern bereit".into();
             guard.blocked_hint = None;
             guard.connected_since_unix = Some(current_unix_ts());
-            guard.push_event("phase", "Netzwerk-Bootstrap abgeschlossen");
+            guard.push_event("phase", "Netzwerkverbindung aufgebaut");
         }
 
         let nickname = hs_nickname
@@ -1020,7 +1032,11 @@ impl SubrosaTransport {
             .ok_or_else(|| SubrosaError::Transport("missing generated onion address".into()))?;
         let local_endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
 
-        telemetry.write().await.main_endpoint_state = Some(ReachabilityState::Bootstrapping);
+        {
+            let mut status = telemetry.write().await;
+            status.main_endpoint_state = Some(ReachabilityState::Bootstrapping);
+            status.main_endpoint_since_unix = Some(current_unix_ts());
+        }
         let status_watcher_task = spawn_endpoint_status_watcher(
             &onion_service,
             Arc::clone(&telemetry),
@@ -1028,7 +1044,8 @@ impl SubrosaTransport {
         );
         let listener_task =
             spawn_inbound_listener(rend_requests, incoming_tx, Arc::clone(&telemetry), false);
-        let keepalive_task = spawn_cgnat_keepalive(Arc::clone(&client));
+        let path_paused = Arc::new(AtomicBool::new(false));
+        let keepalive_task = spawn_cgnat_keepalive(Arc::clone(&client), Arc::clone(&path_paused));
 
         Ok(Self {
             client,
@@ -1037,6 +1054,7 @@ impl SubrosaTransport {
             telemetry,
             listener_task,
             status_watcher_task,
+            path_paused,
             keepalive_task,
             _proxy_adapter_task: proxy_adapter_task,
             invite_service: Mutex::new(None),
@@ -1182,6 +1200,18 @@ impl SubrosaTransport {
             listener_task,
             status_watcher_task,
         })
+    }
+
+    /// Reduces connection activity during a network outage without dropping service state.
+    pub fn pause_until_path_returns(&self) {
+        self.path_paused.store(true, Ordering::Relaxed);
+        self.client.set_dormant(DormantMode::Soft);
+    }
+
+    /// Wakes the existing client after a network path change while Arti repairs its circuits.
+    pub fn wake_after_path_change(&self) {
+        self.path_paused.store(false, Ordering::Relaxed);
+        self.client.set_dormant(DormantMode::Normal);
     }
 
     /// Returns this node's local v3 `.onion` endpoint handle.
@@ -1346,7 +1376,7 @@ async fn watch_bootstrap_progress(
     telemetry: &SharedTelemetry,
 ) {
     let mut events = client.bootstrap_events();
-    let mut last_pct: u8 = 0;
+    let mut last_logged_phase = None;
     let mut last_blocked: Option<String> = None;
     while let Some(status) = events.next().await {
         let pct = frac_to_percent(status.as_frac());
@@ -1355,10 +1385,10 @@ async fn watch_bootstrap_progress(
         guard.bootstrap_percent = pct.max(guard.bootstrap_percent);
         guard.bootstrap_phase = phase_label_for_percent(guard.bootstrap_percent).into();
         guard.blocked_hint.clone_from(&blocked);
-        if pct >= last_pct.saturating_add(25) && pct < 100 {
-            last_pct = pct;
-            let phase = phase_label_for_percent(pct);
-            guard.push_event("phase", format!("{phase} ({pct} %)"));
+        let phase = phase_label_for_percent(guard.bootstrap_percent);
+        if (25..100).contains(&guard.bootstrap_percent) && last_logged_phase != Some(phase) {
+            last_logged_phase = Some(phase);
+            guard.push_event("phase", phase);
         }
         if let Some(ref hint) = blocked
             && last_blocked.as_ref() != Some(hint)
@@ -1369,13 +1399,18 @@ async fn watch_bootstrap_progress(
     }
 }
 
-fn spawn_cgnat_keepalive(client: Arc<TorClient<PreferredRuntime>>) -> JoinHandle<()> {
+fn spawn_cgnat_keepalive(
+    client: Arc<TorClient<PreferredRuntime>>,
+    path_paused: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(45));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            client.set_dormant(DormantMode::Normal);
+            if !path_paused.load(Ordering::Relaxed) {
+                client.set_dormant(DormantMode::Normal);
+            }
         }
     })
 }
@@ -1396,6 +1431,16 @@ enum EndpointRole {
     Invite,
 }
 
+fn endpoint_problem_label(problem: &Problem) -> &'static str {
+    match problem {
+        Problem::DescriptorUpload(_) => "Die Veröffentlichung im Netzwerk ist fehlgeschlagen.",
+        Problem::Ipt(_) => "Empfangsverbindungen konnten nicht aufgebaut werden.",
+        Problem::Runtime(_) => "Der Empfangsdienst meldet einen internen Fehler.",
+        Problem::Pow(_) => "Der Empfangsschutz meldet einen Fehler.",
+        _ => "Der Empfangsdienst meldet eine Störung.",
+    }
+}
+
 fn spawn_endpoint_status_watcher(
     svc: &RunningOnionService,
     telemetry: SharedTelemetry,
@@ -1411,14 +1456,24 @@ fn spawn_endpoint_status_watcher(
         while let Some(status) = statuses.next().await {
             let next = map_hs_state(status.state(), ever_published);
             let mut guard = telemetry.write().await;
-            let current = match role {
-                EndpointRole::Main => &mut guard.main_endpoint_state,
-                EndpointRole::Invite => &mut guard.invite_endpoint_state,
+            let previous = match role {
+                EndpointRole::Main => {
+                    guard.main_endpoint_problem = if next == ReachabilityState::DegradedRetry {
+                        status.current_problem().map(endpoint_problem_label)
+                    } else {
+                        None
+                    };
+                    let previous = guard.main_endpoint_state.replace(next);
+                    if previous != Some(next) {
+                        guard.main_endpoint_since_unix = Some(current_unix_ts());
+                    }
+                    previous
+                }
+                EndpointRole::Invite => guard.invite_endpoint_state.replace(next),
             };
-            if *current == Some(next) {
+            if previous == Some(next) {
                 continue;
             }
-            *current = Some(next);
             match next {
                 ReachabilityState::Published => {
                     let event = if ever_published {
@@ -1430,7 +1485,7 @@ fn spawn_endpoint_status_watcher(
                     ever_published = true;
                 }
                 ReachabilityState::DegradedRetry => {
-                    guard.push_event("warn", format!("{name} wird erneut veröffentlicht…"));
+                    guard.push_event("info", format!("{name} eingeschränkt erreichbar"));
                 }
                 ReachabilityState::Bootstrapping => {}
             }

@@ -1,0 +1,114 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build native library
+        env:
+          OPENSSL_RUST_USE_NASM: '0'
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p subrosa-core
+
+      - name: Build Flutter application
+        working-directory: app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          flutter pub get --enforce-lockfile
+          flutter build windows --release --no-pub
+
+      - name: Assemble release files
+        env:
+          CGO_ENABLED: '0'
+          GOBIN: ${{ runner.temp }}/subrosa-tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bundle = 'app/build/windows/x64/runner/Release'
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/subrosa_core.dll' $bundle
+
+          $lyrebird = 'gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird'
+          $lyrebirdVersion = 'v0.0.0-20261201155143-0332f937b740'
+          go install -trimpath "$lyrebird/cmd/lyrebird@$lyrebirdVersion"
+          Copy-Item "$env:GOBIN/lyrebird.exe" "$bundle/subrosa-pt.exe"
+          $lyrebirdSource = Join-Path (go env GOMODCACHE) "$lyrebird@$lyrebirdVersion"
+          Copy-Item "$lyrebirdSource/LICENSE" "$bundle/LICENSE-lyrebird.txt"
+          Copy-Item LICENSE-MIT, LICENSE-APACHE $bundle
+
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-Item "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" | Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (!$crt) { throw 'MSVC x64 runtime DLLs are missing' }
+          Copy-Item "$($crt.FullName)/*.dll" $bundle
+
+      - name: Package installer
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') {
+            throw 'Invalid Subrosa release version'
+          }
+          $bundle = (Resolve-Path 'app/build/windows/x64/runner/Release').Path
+          $output = (New-Item -ItemType Directory -Force 'dist/windows').FullName
+          $iscc = "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe"
+          & $iscc "/DReleaseVersion=$env:RELEASE_VERSION" "/DBundleDir=$bundle" "/O$output" 'scripts/subrosa-windows.iss'
+
+      - name: Verify installation and application startup
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'subrosa-install-test'
+          $install = Start-Process (Resolve-Path 'dist/windows/Subrosa-Setup-windows-x64.exe') `
+            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exit code $($install.ExitCode)" }
+          $env:SUBROSA_DATA_DIR = Join-Path $env:RUNNER_TEMP 'subrosa-profile-test'
+          $app = Start-Process "$installDir/subrosa_app.exe" -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              if ($app.HasExited) { throw "Subrosa exit code $($app.ExitCode)" }
+              if (Test-Path $env:SUBROSA_DATA_DIR -PathType Container) { break }
+              Start-Sleep -Seconds 1
+            }
+            if (!(Test-Path $env:SUBROSA_DATA_DIR -PathType Container)) {
+              throw 'Flutter did not initialize the native core and create the profile directory'
+            }
+            if ($app.HasExited) { throw "Subrosa exit code $($app.ExitCode)" }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subrosa-windows-x64
+          path: dist/windows/Subrosa-Setup-windows-x64.exe
+          if-no-files-found: error

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/McCryptoX/Subrosa/releases/latest">
-    <img src="https://img.shields.io/badge/Download-macOS%20Apple%20Silicon%20(v0.1.0--alpha.2)-10b981?style=flat-square&logo=apple" alt="Download macOS Binary" />
+    <img src="https://img.shields.io/badge/Download-macOS%20%2F%20Windows-10b981?style=flat-square" alt="Download Subrosa for macOS or Windows" />
   </a>
   <a href="Cargo.toml">
     <img src="https://img.shields.io/badge/Rust-2024%20(%E2%89%A5%201.92)-111827?style=flat-square&logo=rust" alt="Rust Edition 2024" />
@@ -29,6 +29,7 @@
 
 <p align="center">
   <a href="#download--install-macos-apple-silicon">Download (macOS)</a> &nbsp;·&nbsp;
+  <a href="#download--install-windows-x64">Download (Windows)</a> &nbsp;·&nbsp;
   <a href="#core-features">Features</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#cryptographic-stack">Cryptography</a> &nbsp;·&nbsp;
@@ -44,7 +45,7 @@
 | :--- | :--- |
 | **Zero Central Infrastructure** | No relay servers, no discovery directories, no cloud backups, and no APNs/FCM push gateways. Direct P2P circuits over embedded [Arti](https://gitlab.torproject.org/tpo/core/arti) Tor v3 Onion Services. |
 | **Zero Metadata Footprint** | No phone numbers, emails, global usernames, or address book access. Accounts are generated 100% locally and offline. |
-| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption (sealing content + metadata) wrapped inside a rotatable outer `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope with randomized `16–24 KB` coarse bucket padding. |
+| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption (sealing content + metadata) wrapped inside a rotatable outer `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope with randomized 40 KiB base buckets. |
 | **Strict Text-Only Scope** | Plain text messages and encrypted control/receipt envelopes only — no images, files, codecs, link previews, or WebViews. |
 | **Hard Core / UI Boundary** | 100% of crypto, MLS, SQLCipher storage, and networking lives inside [`core/subrosa-core`](core/subrosa-core); [`app/`](app/) holds zero security or protocol logic. |
 
@@ -52,31 +53,32 @@
 
 ## Download & Install (macOS Apple Silicon)
 
-Pre-built, self-contained macOS (`arm64`) binaries are published under [**GitHub Releases (`v0.1.0-alpha.2`)**](https://github.com/McCryptoX/Subrosa/releases/latest) (all [Releases](https://github.com/McCryptoX/Subrosa/releases)). `libsubrosa_core.dylib` (`liblzma`, `SQLCipher`, `OpenSSL`) and `subrosa-pt` are statically bundled — **no Homebrew or developer tools are needed at runtime**.
+Download `Subrosa-macos-arm64.zip` and `SHA256SUMS.txt` from the [latest GitHub release](https://github.com/McCryptoX/Subrosa/releases/latest). The bundle includes the native library and bridge transport.
 
-1. Download **`Subrosa-macos-arm64.zip`** and **`SHA256SUMS.txt`** from [**Latest Release**](https://github.com/McCryptoX/Subrosa/releases/latest).
-2. Open **Terminal** in your Downloads directory (`cd ~/Downloads`) and run:
+In the download directory, verify the ZIP and extract the app:
 
 ```zsh
-# 1. Verify integrity (recommended)
-shasum -a 256 -c SHA256SUMS.txt
-
-# 2. Extract the app bundle
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 unzip Subrosa-macos-arm64.zip
-
-# 3. Remove the macOS Gatekeeper quarantine flag (ad-hoc signed build)
-xattr -cr Subrosa.app
-
-# 4. Optional: move into Applications and launch
-mv Subrosa.app /Applications/
-open /Applications/Subrosa.app
 ```
 
+Open `Subrosa.app` and optionally move it to Applications. For releases produced by the notarized build workflow, verify the build provenance with `gh attestation verify Subrosa-macos-arm64.zip --repo McCryptoX/Subrosa`.
+
 > [!NOTE]
-> **Why `xattr -cr Subrosa.app` is required:** This alpha build is ad-hoc signed without a paid Apple Developer ID notarization certificate, so macOS Gatekeeper marks downloaded `.zip` archives as quarantined. Clearing the quarantine attribute lets `Subrosa.app` open cleanly. If macOS still warns on first launch, right-click `Subrosa.app` → **Open**, or allow it once via **System Settings → Privacy & Security → Open Anyway**.
+> Alpha builds with ad-hoc signing may be blocked on first launch. After verifying the download, approve the app in **System Settings → Privacy & Security → Open Anyway** if needed.
 
 - **First Launch:** Choose a local display name and master passphrase (optionally cached in the **macOS Keychain** for automatic unlock).
 - **Background Menu Bar Mode:** Closing the window or pressing `Cmd+Q` hides Subrosa to the macOS menu bar while keeping overlay circuits online. Use the menu bar icon (`Beenden`) to quit completely.
+
+## Download & Install (Windows x64)
+
+Download `Subrosa-Setup-windows-x64.exe` and `SHA256SUMS.txt` from the [latest GitHub release](https://github.com/McCryptoX/Subrosa/releases/latest). In PowerShell, check that the SHA-256 hash matches the installer entry in `SHA256SUMS.txt`.
+
+```powershell
+Get-FileHash .\Subrosa-Setup-windows-x64.exe -Algorithm SHA256
+```
+
+Open the installer and then select **Subrosa** in the Start menu. The installer includes the Flutter runtime, native library and bridge transport. Windows SmartScreen may prompt for confirmation for unsigned Alpha builds.
 
 ---
 

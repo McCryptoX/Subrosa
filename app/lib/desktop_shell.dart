@@ -15,6 +15,7 @@ class DesktopShell {
   static VoidCallback? _onSyncNow;
   static VoidCallback? _onOpenConnectionView;
   static VoidCallback? _onLockProfile;
+  static Future<void> Function(bool)? _onNetworkPathChanged;
   static ValueChanged<bool>? _onWindowVisibilityChanged;
 
   static bool get isSupportedDesktop => !kIsWeb && Platform.isMacOS;
@@ -39,11 +40,13 @@ class DesktopShell {
     VoidCallback? onSyncNow,
     VoidCallback? onOpenConnectionView,
     VoidCallback? onLockProfile,
+    Future<void> Function(bool)? onNetworkPathChanged,
     ValueChanged<bool>? onWindowVisibilityChanged,
   }) {
     _onSyncNow = onSyncNow;
     _onOpenConnectionView = onOpenConnectionView;
     _onLockProfile = onLockProfile;
+    _onNetworkPathChanged = onNetworkPathChanged;
     _onWindowVisibilityChanged = onWindowVisibilityChanged;
 
     if (_handlerRegistered || !isSupportedDesktop) {
@@ -58,6 +61,8 @@ class DesktopShell {
           _onOpenConnectionView?.call();
         case 'actionLockProfile':
           _onLockProfile?.call();
+        case 'networkPathChanged':
+          await _onNetworkPathChanged?.call(call.arguments == true);
         case 'windowVisibilityChanged':
           final bool visible = call.arguments as bool? ?? true;
           _onWindowVisibilityChanged?.call(visible);
@@ -71,6 +76,7 @@ class DesktopShell {
     _onSyncNow = null;
     _onOpenConnectionView = null;
     _onLockProfile = null;
+    _onNetworkPathChanged = null;
     _onWindowVisibilityChanged = null;
   }
 

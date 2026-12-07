@@ -9,7 +9,7 @@ use std::{
 
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{
-    sync::{Mutex, Notify, RwLock, mpsc},
+    sync::{Mutex, Notify, RwLock, mpsc, watch},
     task::JoinHandle,
 };
 use tracing::{info, warn};
@@ -36,7 +36,8 @@ use crate::{
 const MAX_OUTBOUND_BATCH: i64 = 16;
 const MAX_FLUSH_PASSES: usize = 4;
 const OUTBOUND_TICK_SECS: u64 = 5;
-const REACHABILITY_WAIT_SECS: u64 = 90;
+const TRANSPORT_START_TIMEOUT: Duration = Duration::from_secs(90);
+const INVITE_SERVICE_GENERATION: u64 = 1;
 
 /// UI-safe summary of local profile lock state, identity metadata, and network health.
 ///
@@ -114,12 +115,46 @@ pub struct MessageDto {
     pub body_text: String,
     /// Delivery state (`queued`, `sent`, `delivered`, `failed`, `paused_membership_changed`, `system_notice`).
     pub delivery_status: String,
+    /// Local queue detail for outgoing messages.
+    pub delivery_detail: Option<String>,
     /// Sender creation timestamp (Unix seconds).
     pub created_at: i64,
     /// Unix timestamp when delivery ACK was confirmed (`None` while queued/failed).
     pub delivered_at: Option<i64>,
     /// Unix timestamp when peer read receipt confirmed viewing (`None` if unread or receipts disabled).
     pub read_at: Option<i64>,
+}
+
+/// Local invitation metadata. The token and remote endpoint are excluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitationStatusDto {
+    /// Local invitation ID.
+    pub invite_id: String,
+    /// Expiration as Unix seconds.
+    pub expires_at: i64,
+    /// Local state (active, used, expired or revoked).
+    pub state: String,
+}
+
+/// Newly issued compact invitation, returned only at creation time.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CreatedInvitationDto {
+    /// Shareable invitation token.
+    pub token: String,
+    /// Local invitation ID.
+    pub invite_id: String,
+    /// Expiration as Unix seconds.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for CreatedInvitationDto {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatedInvitationDto")
+            .field("invite_id", &self.invite_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result returned when creating a 3+ person serverless group chat.
@@ -217,6 +252,10 @@ pub struct ConnectionTelemetryDto {
     pub bootstrap_phase: String,
     /// Main endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
     pub main_endpoint_state: String,
+    /// When the current main endpoint state started, in Unix seconds.
+    pub main_endpoint_since_unix: Option<i64>,
+    /// Sanitized description of the current main endpoint problem.
+    pub main_endpoint_problem: Option<String>,
     /// Dedicated invite endpoint state (`offline`, `bootstrapping`, `published`, `degraded_retry`).
     pub invite_endpoint_state: String,
     /// Active transport mode (`direct`, `obfs4`, `webtunnel`).
@@ -259,7 +298,6 @@ struct NetworkRuntimeState {
     transport: Option<Arc<SubrosaTransport>>,
     telemetry: SharedTelemetry,
     invite_tx: Option<mpsc::Sender<InviteStreamExchange>>,
-    invite_generation: u64,
     bg_tasks: Vec<JoinHandle<()>>,
     generation: u64,
 }
@@ -272,7 +310,6 @@ impl NetworkRuntimeState {
             transport: None,
             telemetry: Arc::new(RwLock::new(ConnectionTelemetryState::offline())),
             invite_tx: None,
-            invite_generation: 0,
             bg_tasks: Vec::new(),
             generation: 0,
         }
@@ -286,6 +323,7 @@ struct GlobalSession {
     network_lifecycle: Mutex<()>,
     flush_lock: Arc<Mutex<()>>,
     flush_notify: Arc<Notify>,
+    network_generation: watch::Sender<u64>,
 }
 
 static GLOBAL_SESSION: OnceLock<GlobalSession> = OnceLock::new();
@@ -297,6 +335,7 @@ fn session() -> &'static GlobalSession {
         network_lifecycle: Mutex::new(()),
         flush_lock: Arc::new(Mutex::new(())),
         flush_notify: Arc::new(Notify::new()),
+        network_generation: watch::Sender::new(0),
     })
 }
 
@@ -521,6 +560,69 @@ pub async fn lock_profile() -> std::result::Result<(), String> {
 /// Returns an error if the profile is locked or persisted network configuration is invalid.
 pub async fn start_network() -> std::result::Result<ProfileStatusDto, String> {
     let _lifecycle = session().network_lifecycle.lock().await;
+    start_network_inner(false).await
+}
+
+/// Pauses delivery on path loss and resumes the active transport on return or wake.
+///
+/// # Errors
+/// Returns an error if the active settings or pending queue cannot be restored.
+pub async fn handle_system_network_change(available: bool) -> std::result::Result<(), String> {
+    let _lifecycle = session().network_lifecycle.lock().await;
+    let active = {
+        let mut net = session().network.lock().await;
+        if net.status == "offline" {
+            return Ok(());
+        }
+        let transport = net.transport.clone();
+        if transport.is_some() {
+            net.generation = net.generation.saturating_add(1);
+            session().network_generation.send_replace(net.generation);
+            net.status = "connecting".into();
+        }
+        transport.map(|transport| (transport, Arc::clone(&net.telemetry)))
+    };
+
+    if let Some((transport, telemetry)) = active {
+        if available {
+            // Let the canceled flush release any claims before starting the next one.
+            let _flush_guard = session().flush_lock.lock().await;
+            transport.wake_after_path_change();
+            session().network.lock().await.status = "online".into();
+            {
+                let mut telemetry = telemetry.write().await;
+                telemetry.bootstrap_phase = "Verbindungskern bereit".into();
+                telemetry.push_event("info", "Verbindung nach Aufwachen oder Netzwechsel fortgesetzt");
+            }
+            if let Some(ref unlocked) = *session().profile.lock().await {
+                let storage = unlocked.engine.storage();
+                let now = current_unix_ts();
+                storage.recover_stuck_in_flight(now).map_err(sanitize_user_error)?;
+                storage.reset_pending_backoff(now).map_err(sanitize_user_error)?;
+            }
+            trigger_background_flush();
+        } else {
+            transport.pause_until_path_returns();
+            let mut telemetry = telemetry.write().await;
+            telemetry.bootstrap_phase = "Warte auf Netzwerkverbindung…".into();
+            telemetry.push_event("info", "Lokale Netzwerkverbindung unterbrochen");
+        }
+    } else if available {
+        start_network_inner(true).await?;
+    } else {
+        let history = recent_network_lifecycle_events().await;
+        stop_network_inner().await;
+        let mut net = session().network.lock().await;
+        net.status = "connecting".into();
+        let mut telemetry = net.telemetry.write().await;
+        telemetry.events = history;
+        telemetry.bootstrap_phase = "Warte auf Netzwerkverbindung…".into();
+        telemetry.push_event("info", "Lokale Netzwerkverbindung unterbrochen");
+    }
+    Ok(())
+}
+
+async fn start_network_inner(recovering: bool) -> std::result::Result<ProfileStatusDto, String> {
     let (net_cfg, onion_seed, state_dir, cache_dir, data_dir_str) = {
         let guard = session().profile.lock().await;
         let unlocked = guard
@@ -549,17 +651,33 @@ pub async fn start_network() -> std::result::Result<ProfileStatusDto, String> {
         )
     };
 
+    let mut initial_tel = ConnectionTelemetryState::offline();
+    if recovering {
+        initial_tel.events = recent_network_lifecycle_events().await;
+    }
     stop_network_inner().await;
 
-    let mut initial_tel = ConnectionTelemetryState::offline();
     initial_tel.bootstrap_percent = 5;
     initial_tel.bootstrap_phase = "Initialisiere Overlay-Verbindung…".into();
-    initial_tel.push_event("phase", "Verbindungsaufbau gestartet");
+    if recovering {
+        let guard = session().profile.lock().await;
+        if let Some(ref unlocked) = *guard {
+            unlocked
+                .engine
+                .storage()
+                .reset_pending_backoff(current_unix_ts())
+                .map_err(sanitize_user_error)?;
+        }
+        initial_tel.push_event("info", "Verbindungsaufbau nach Aufwachen oder Netzwechsel");
+    } else {
+        initial_tel.push_event("phase", "Verbindungsaufbau gestartet");
+    }
     let telemetry = Arc::new(RwLock::new(initial_tel));
 
     let generation = {
         let mut net = session().network.lock().await;
         net.generation = net.generation.saturating_add(1);
+        session().network_generation.send_replace(net.generation);
         net.status = "connecting".into();
         net.last_error = None;
         net.telemetry = Arc::clone(&telemetry);
@@ -587,6 +705,14 @@ pub async fn start_network() -> std::result::Result<ProfileStatusDto, String> {
     Ok(get_profile_status(data_dir_str).await)
 }
 
+async fn recent_network_lifecycle_events()
+-> std::collections::VecDeque<crate::transport::TelemetryEvent> {
+    let telemetry = session().network.lock().await.telemetry.clone();
+    let mut events = telemetry.read().await.events.clone();
+    events.retain(|event| matches!(event.kind.as_str(), "phase" | "info" | "warn" | "error"));
+    events
+}
+
 async fn start_transport_with_retry(
     generation: u64,
     net_cfg: &NetworkConfig,
@@ -596,18 +722,25 @@ async fn start_transport_with_retry(
     incoming_tx: mpsc::Sender<InviteFrameVerdict>,
     telemetry: SharedTelemetry,
 ) -> Option<Result<SubrosaTransport>> {
-    match SubrosaTransport::start_with_seed_verdict_telemetry(
-        state_dir,
-        cache_dir,
-        net_cfg,
-        "subrosa-node",
-        onion_seed,
-        incoming_tx.clone(),
-        Arc::clone(&telemetry),
-    )
-    .await
-    {
-        Ok(t) => Some(Ok(t)),
+    let connect = || async {
+        tokio::time::timeout(
+            TRANSPORT_START_TIMEOUT,
+            SubrosaTransport::start_with_seed_verdict_telemetry(
+                state_dir,
+                cache_dir,
+                net_cfg,
+                "subrosa-node",
+                onion_seed,
+                incoming_tx.clone(),
+                Arc::clone(&telemetry),
+            ),
+        )
+        .await
+        .map_err(|_| SubrosaError::Transport("bootstrap timed out".into()))?
+    };
+
+    match connect().await {
+        Ok(transport) => Some(Ok(transport)),
         Err(first_err) => {
             warn!(error = %first_err, "overlay bootstrap failed; retrying once after pause");
             {
@@ -622,18 +755,7 @@ async fn start_transport_with_retry(
             if session().network.lock().await.generation != generation {
                 return None;
             }
-            Some(
-                SubrosaTransport::start_with_seed_verdict_telemetry(
-                    state_dir,
-                    cache_dir,
-                    net_cfg,
-                    "subrosa-node",
-                    onion_seed,
-                    incoming_tx,
-                    telemetry,
-                )
-                .await,
-            )
+            Some(connect().await)
         }
     }
 }
@@ -677,27 +799,25 @@ async fn bootstrap_network_task(
                 }
             }
 
-            if let Err(e) = transport
-                .ensure_invite_exchange_endpoint(1, invite_tx.clone())
-                .await
-            {
-                warn!(error = %e, "failed pre-warming invite endpoint");
-            }
-
-            let wait_dur = Duration::from_secs(REACHABILITY_WAIT_SECS);
-            if let Err(e) = transport.wait_until_reachable(wait_dur).await {
-                warn!(error = %e, "overlay reachability wait elapsed; continuing background sync");
-            }
-
             let mut net = session().network.lock().await;
             if net.generation != generation {
                 return;
             }
 
-            let bg_tasks = spawn_network_loops(&transport, incoming_rx, invite_rx);
+            let mut bg_tasks = spawn_network_loops(&transport, incoming_rx, invite_rx);
+            let invite_transport = Arc::clone(&transport);
+            let invite_warmup_tx = invite_tx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                if invite_transport
+                    .ensure_invite_exchange_endpoint(INVITE_SERVICE_GENERATION, invite_warmup_tx)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("invite listener warm-up failed");
+                }
+            }));
             net.transport = Some(transport);
             net.invite_tx = Some(invite_tx);
-            net.invite_generation = net.invite_generation.max(1);
             net.status = "online".into();
             net.last_error = None;
             net.bg_tasks = bg_tasks;
@@ -737,7 +857,9 @@ fn spawn_network_loops(
                                 crate::engine::InboundAction::ReconnectApplied { .. }
                                     | crate::engine::InboundAction::TransportKeyRotated { .. }
                             );
-                            (true, keys_changed)
+                            let accepted =
+                                !matches!(action, crate::engine::InboundAction::ForkDetected(_));
+                            (accepted, keys_changed)
                         }
                         Err(e) => {
                             warn!(error = %e, "ignored invalid inbound frame");
@@ -780,7 +902,7 @@ fn spawn_network_loops(
                 _ = interval.tick() => {}
                 () = session().flush_notify.notified() => {}
             }
-            if let Err(e) = flush_with_transport(&transport_for_sync).await {
+            if let Err(e) = flush_with_transport(&transport_for_sync, false).await {
                 warn!(error = %e, "periodic outbound flush failed");
             }
         }
@@ -812,6 +934,7 @@ async fn stop_network_inner() {
         disconnected.push_event("info", "Verbindung getrennt");
         let mut net = session().network.lock().await;
         net.generation = net.generation.saturating_add(1);
+        session().network_generation.send_replace(net.generation);
         net.status = "offline".into();
         net.last_error = None;
         net.invite_tx = None;
@@ -827,6 +950,7 @@ async fn stop_network_inner() {
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
+    let _flush_guard = session().flush_lock.lock().await;
     let guard = session().profile.lock().await;
     if let Some(ref unlocked) = *guard
         && let Err(e) = unlocked
@@ -896,9 +1020,14 @@ pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
 
 /// Returns live in-memory overlay connection telemetry without leaking addresses or secrets.
 pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
-    let (network_state, network_error, telemetry_handle) = {
+    let (network_state, network_error, telemetry_handle, paused) = {
         let net = session().network.lock().await;
-        (net.status.clone(), net.last_error.clone(), net.telemetry.clone())
+        (
+            net.status.clone(),
+            net.last_error.clone(),
+            net.telemetry.clone(),
+            net.transport.is_some() && net.status == "connecting",
+        )
     };
     let snap = telemetry_handle.read().await.clone();
 
@@ -917,16 +1046,12 @@ pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
 
     ConnectionTelemetryDto {
         network_state,
-        bootstrap_percent: snap.bootstrap_percent,
+        bootstrap_percent: if paused { 0 } else { snap.bootstrap_percent },
         bootstrap_phase: snap.bootstrap_phase,
-        main_endpoint_state: snap
-            .main_endpoint_state
-            .map_or("offline", ReachabilityState::as_str)
-            .to_owned(),
-        invite_endpoint_state: snap
-            .invite_endpoint_state
-            .map_or("offline", ReachabilityState::as_str)
-            .to_owned(),
+        main_endpoint_state: endpoint_status(snap.main_endpoint_state, paused),
+        main_endpoint_since_unix: snap.main_endpoint_since_unix.filter(|_| !paused),
+        main_endpoint_problem: snap.main_endpoint_problem.filter(|_| !paused).map(str::to_owned),
+        invite_endpoint_state: endpoint_status(snap.invite_endpoint_state, paused),
         transport_mode,
         proxy_active,
         connected_since_unix: snap.connected_since_unix,
@@ -950,14 +1075,94 @@ pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
     }
 }
 
+fn endpoint_status(reachability: Option<ReachabilityState>, paused: bool) -> String {
+    if paused {
+        "offline".into()
+    } else {
+        reachability.map_or("offline", ReachabilityState::as_str).to_owned()
+    }
+}
+
+/// Exports a local report limited to sanitized status, timestamps and lifecycle events.
+pub async fn connection_diagnostic_report() -> String {
+    let telemetry = get_connection_telemetry().await;
+    let events: Vec<_> = telemetry.events.iter()
+        .filter(|event| matches!(event.kind.as_str(), "phase" | "info" | "warn" | "error"))
+        .map(|event| serde_json::json!({
+            "timestamp_unix": event.timestamp_unix, "category": event.kind, "message": event.message,
+        }))
+        .collect();
+    serde_json::json!({
+        "timestamp_unix": current_unix_ts(),
+        "network_state": telemetry.network_state,
+        "bootstrap_percent": telemetry.bootstrap_percent,
+        "bootstrap_phase": telemetry.bootstrap_phase,
+        "chat_reception": telemetry.main_endpoint_state,
+        "chat_reception_since_unix": telemetry.main_endpoint_since_unix,
+        "chat_reception_problem": telemetry.main_endpoint_problem,
+        "invite_reception": telemetry.invite_endpoint_state,
+        "events": events,
+    })
+    .to_string()
+}
+
+/// Lists recent local invitations and their current status.
+///
+/// # Errors
+/// Returns an error when the profile is locked or storage fails.
+pub async fn list_invitations() -> std::result::Result<Vec<InvitationStatusDto>, String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    let storage = unlocked.engine.storage();
+    let now = current_unix_ts();
+    storage
+        .prune_expired_invites(now)
+        .map_err(sanitize_user_error)?;
+    let records = storage
+        .list_invite_statuses(now)
+        .map_err(sanitize_user_error)?;
+    Ok(records
+        .into_iter()
+        .map(|(invite_id, expires_at, state)| InvitationStatusDto {
+            invite_id,
+            expires_at,
+            state,
+        })
+        .collect())
+}
+
+/// Withdraws an unused local invitation.
+///
+/// # Errors
+/// Returns an error when the profile is locked or the invitation is no longer active.
+pub async fn revoke_invitation(invite_id: String) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    if !unlocked
+        .engine
+        .storage()
+        .revoke_invitation(&invite_id, current_unix_ts())
+        .map_err(sanitize_user_error)?
+    {
+        return Err("Diese Einladung ist nicht mehr aktiv.".into());
+    }
+    Ok(())
+}
+
 /// Generates a Zero-Metadata, time-limited single-use `subrosa://inv2/...` token on a
 /// dedicated rotatable invite endpoint.
 ///
 /// # Errors
 /// Returns an error if the profile is locked or the network connection is not yet ready.
-pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<String, String> {
-    let (transport, invite_tx, invite_gen) = {
-        let mut net = session().network.lock().await;
+pub async fn create_one_time_invite(
+    ttl_hours: u32,
+) -> std::result::Result<CreatedInvitationDto, String> {
+    let (transport, invite_tx, generation) = {
+        let net = session().network.lock().await;
         let t = net.transport.clone().ok_or_else(|| {
             "Bitte zuerst die Netzwerkverbindung starten, bis Status 'Bereit' erreicht ist."
                 .to_owned()
@@ -966,12 +1171,11 @@ pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<Strin
             .invite_tx
             .clone()
             .ok_or_else(|| "Einladungsdienst ist noch nicht bereit.".to_owned())?;
-        net.invite_generation = net.invite_generation.saturating_add(1);
-        (t, tx, net.invite_generation)
+        (t, tx, net.generation)
     };
 
     let invite_ep = transport
-        .ensure_invite_exchange_endpoint(invite_gen, invite_tx)
+        .ensure_invite_exchange_endpoint(INVITE_SERVICE_GENERATION, invite_tx)
         .await
         .map_err(sanitize_user_error)?;
     if let Err(e) = transport
@@ -982,13 +1186,22 @@ pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<Strin
     }
 
     let ttl_secs = i64::from(ttl_hours.clamp(1, 168)) * 3600;
+    let _lifecycle = session().network_lifecycle.lock().await;
+    if session().network.lock().await.generation != generation {
+        return Err("Die Verbindung hat sich geändert. Bitte versuche es erneut.".into());
+    }
     let mut guard = session().profile.lock().await;
     let unlocked = guard
         .as_mut()
         .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
     unlocked
         .engine
-        .create_compact_one_time_invite(&invite_ep, ttl_secs)
+        .issue_compact_invite(&invite_ep, ttl_secs)
+        .map(|(token, invite_id, expires_at)| CreatedInvitationDto {
+            token,
+            invite_id,
+            expires_at,
+        })
         .map_err(sanitize_user_error)
 }
 
@@ -1380,6 +1593,27 @@ pub async fn send_text_message(
     Ok(created)
 }
 
+/// Reopens exhausted transport retries for an outgoing message.
+///
+/// # Errors
+/// Returns an error when the queued message cannot be retried.
+pub async fn retry_outgoing_message(message_id: String) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    if !unlocked
+        .engine
+        .storage()
+        .retry_failed_outbound(&message_id, current_unix_ts())
+        .map_err(sanitize_user_error)?
+    {
+        return Err("Für diese Nachricht ist kein erneuter Versand möglich.".into());
+    }
+    trigger_background_flush();
+    Ok(())
+}
+
 /// Immediately flushes all due outbound queue entries when connected.
 ///
 /// # Errors
@@ -1387,30 +1621,11 @@ pub async fn send_text_message(
 pub async fn sync_now() -> std::result::Result<SyncStatsDto, String> {
     let transport = {
         let net = session().network.lock().await;
-        net.transport.clone()
+        if net.status == "online" { net.transport.clone() } else { None }
     }
     .ok_or_else(|| "Keine aktive Netzwerkverbindung.".to_owned())?;
 
-    let _flush_guard = session().flush_lock.lock().await;
-    {
-        let guard = session().profile.lock().await;
-        let unlocked = guard
-            .as_ref()
-            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
-        let now = current_unix_ts();
-        unlocked
-            .engine
-            .storage()
-            .recover_stuck_in_flight(now)
-            .map_err(sanitize_user_error)?;
-        unlocked
-            .engine
-            .storage()
-            .reset_pending_backoff(now)
-            .map_err(sanitize_user_error)?;
-    }
-
-    let stats = flush_unlocked(&transport)
+    let stats = flush_with_transport(&transport, true)
         .await
         .map_err(sanitize_user_error)?;
     Ok(SyncStatsDto {
@@ -1502,9 +1717,33 @@ fn trigger_background_flush() {
 
 async fn flush_with_transport(
     transport: &Arc<SubrosaTransport>,
+    reset_backoff: bool,
 ) -> Result<crate::queue::QueueBatchStats> {
     let _flush_guard = session().flush_lock.lock().await;
-    flush_unlocked(transport).await
+    let mut network_generation = session().network_generation.subscribe();
+    {
+        let net = session().network.lock().await;
+        if net.status != "online" {
+            return Ok(crate::queue::QueueBatchStats::default());
+        }
+        if !net.transport.as_ref().is_some_and(|active| Arc::ptr_eq(active, transport)) {
+            return Err(SubrosaError::Transport("network session changed".into()));
+        }
+    }
+    if reset_backoff {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| SubrosaError::Storage("profile is locked".into()))?;
+        let now = current_unix_ts();
+        unlocked.engine.storage().recover_stuck_in_flight(now)?;
+        unlocked.engine.storage().reset_pending_backoff(now)?;
+    }
+    tokio::select! {
+        biased;
+        _ = network_generation.changed() => Err(SubrosaError::Transport("network session changed".into())),
+        result = flush_unlocked(transport) => result,
+    }
 }
 
 async fn flush_unlocked(
@@ -1746,6 +1985,7 @@ pub(crate) fn list_message_dtos(
     let receipts_enabled = engine.read_receipts_enabled().unwrap_or(true);
     let contacts = storage.list_contacts()?;
     let records: Vec<MessageRecord> = storage.list_messages(conversation_id)?;
+    let delivery_details = storage.outbound_delivery_details(conversation_id)?;
     Ok(records
         .into_iter()
         .map(|r| {
@@ -1765,6 +2005,9 @@ pub(crate) fn list_message_dtos(
                     })
             };
             MessageDto {
+                delivery_detail: is_outgoing
+                    .then(|| delivery_details.get(&r.message_id).cloned())
+                    .flatten(),
                 message_id: r.message_id,
                 conversation_id: r.conversation_id,
                 sender_account_id: r.sender_account_id,
@@ -1921,6 +2164,21 @@ mod tests {
         assert_eq!(loaded.proxy_host.as_deref(), Some("127.0.0.1"));
         assert_eq!(loaded.proxy_port, Some(8080));
         assert!(loaded.has_proxy_password);
+
+        handle_system_network_change(false).await?;
+        handle_system_network_change(true).await?;
+        assert_eq!(get_connection_telemetry().await.network_state, "offline");
+        // A path loss keeps a session eligible for recovery until the user disconnects it.
+        session().network.lock().await.status = "connecting".into();
+        handle_system_network_change(false).await?;
+        let telemetry = get_connection_telemetry().await;
+        assert_eq!(telemetry.network_state, "connecting");
+        assert_eq!(telemetry.bootstrap_phase, "Warte auf Netzwerkverbindung…");
+        let report = connection_diagnostic_report().await;
+        assert!(report.contains("Lokale Netzwerkverbindung unterbrochen"));
+        assert!(!report.contains("127.0.0.1"));
+        assert!(!report.contains("proxy-pass"));
+        stop_network().await?;
 
         // One-time invite requires an active transport connection.
         assert!(create_one_time_invite(24).await.is_err());

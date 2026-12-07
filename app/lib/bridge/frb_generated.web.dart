@@ -54,6 +54,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ConversationDto dco_decode_conversation_dto(dynamic raw);
 
   @protected
+  CreatedInvitationDto dco_decode_created_invitation_dto(dynamic raw);
+
+  @protected
   GroupCreatedDto dco_decode_group_created_dto(dynamic raw);
 
   @protected
@@ -61,6 +64,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  InvitationStatusDto dco_decode_invitation_status_dto(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -73,6 +79,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<GroupMemberDto> dco_decode_list_group_member_dto(dynamic raw);
+
+  @protected
+  List<InvitationStatusDto> dco_decode_list_invitation_status_dto(dynamic raw);
 
   @protected
   List<MessageDto> dco_decode_list_message_dto(dynamic raw);
@@ -156,6 +165,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ConversationDto sse_decode_conversation_dto(SseDeserializer deserializer);
 
   @protected
+  CreatedInvitationDto sse_decode_created_invitation_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   GroupCreatedDto sse_decode_group_created_dto(SseDeserializer deserializer);
 
   @protected
@@ -163,6 +177,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  InvitationStatusDto sse_decode_invitation_status_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -179,6 +198,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<GroupMemberDto> sse_decode_list_group_member_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<InvitationStatusDto> sse_decode_list_invitation_status_dto(
     SseDeserializer deserializer,
   );
 
@@ -281,6 +305,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_created_invitation_dto(
+    CreatedInvitationDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_group_created_dto(
     GroupCreatedDto self,
     SseSerializer serializer,
@@ -294,6 +324,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invitation_status_dto(
+    InvitationStatusDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -313,6 +349,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_group_member_dto(
     List<GroupMemberDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_invitation_status_dto(
+    List<InvitationStatusDto> self,
     SseSerializer serializer,
   );
 

@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import Network
 import Security
 
 @main
@@ -11,6 +12,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var statusItem: NSStatusItem?
 
   private var statusMenuItem: NSMenuItem?
+  private var receptionMenuItem: NSMenuItem?
   private var trafficMenuItem: NSMenuItem?
   private var unreadMenuItem: NSMenuItem?
   private var syncMenuItem: NSMenuItem?
@@ -18,6 +20,9 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
 
   private var allowFullQuit = false
   private var animTimer: Timer?
+  private let networkPaths = NWPathMonitor()
+  private var lastNetworkPath: NWPath?
+  private var networkRefreshTimer: Timer?
   private var animPhase = false
   private var trafficPulseUntil = Date.distantPast
 
@@ -41,7 +46,41 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       name: NSWorkspace.willPowerOffNotification,
       object: nil
     )
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self,
+      selector: #selector(handleWorkspaceDidWake(_:)),
+      name: NSWorkspace.didWakeNotification,
+      object: nil
+    )
+    networkPaths.pathUpdateHandler = { [weak self] path in
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        let previous = self.lastNetworkPath
+        self.lastNetworkPath = path
+        guard let previous = previous, previous != path else { return }
+        if path.status == .satisfied {
+          self.scheduleNetworkRefresh()
+        } else {
+          self.networkRefreshTimer?.invalidate()
+          self.desktopChannel?.invokeMethod("networkPathChanged", arguments: false)
+        }
+      }
+    }
+    networkPaths.start(queue: DispatchQueue(label: "org.subrosa.app.network-path"))
     refreshMenuBarPresentation()
+  }
+
+  @objc private func handleWorkspaceDidWake(_ notification: Notification) {
+    DispatchQueue.main.async { [weak self] in self?.scheduleNetworkRefresh() }
+  }
+
+  private func scheduleNetworkRefresh() {
+    networkRefreshTimer?.invalidate()
+    networkRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) {
+      [weak self] _ in
+      guard let self = self, self.lastNetworkPath?.status != .unsatisfied else { return }
+      self.desktopChannel?.invokeMethod("networkPathChanged", arguments: true)
+    }
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -124,6 +163,12 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     stItem.isEnabled = false
     statusMenuItem = stItem
     menu.addItem(stItem)
+
+    let rxItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    rxItem.isEnabled = false
+    rxItem.isHidden = true
+    receptionMenuItem = rxItem
+    menu.addItem(rxItem)
 
     let trItem = NSMenuItem(
       title: "Datenverkehr: ↑ 0 KB · ↓ 0 KB · 0 wartend",
@@ -309,13 +354,10 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   }
 
   private func updateAnimationTimer() {
-    let isPulsingTraffic = Date() < trafficPulseUntil
+    let isPulsingTraffic = stateNetwork == "online" && Date() < trafficPulseUntil
     let isWorking =
       stateUnlocked
-      && (stateNetwork == "connecting"
-        || stateReachability == "bootstrapping"
-        || stateReachability == "degraded_retry"
-        || isPulsingTraffic)
+      && (stateNetwork == "connecting" || isPulsingTraffic)
 
     if isWorking {
       if animTimer == nil {
@@ -343,16 +385,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     if !stateUnlocked {
       statusLabel = "Gesperrt"
     } else if stateNetwork == "online" {
-      switch stateReachability {
-      case "published":
-        statusLabel = "Bereit · 3-Hop aktiv"
-      case "degraded_retry":
-        statusLabel = "Schaltkreis wird erneuert…"
-      case "bootstrapping":
-        statusLabel = "Endpunkt wird veröffentlicht…"
-      default:
-        statusLabel = "Bereit"
-      }
+      statusLabel = "Online"
     } else if stateNetwork == "connecting" {
       statusLabel = "Verbinde… (\(stateBootstrapPercent) %)"
     } else if stateNetwork == "error" {
@@ -362,6 +395,17 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     }
 
     statusMenuItem?.title = "Status: \(statusLabel)"
+    receptionMenuItem?.isHidden = !stateUnlocked || stateNetwork != "online"
+    switch stateReachability {
+    case "published":
+      receptionMenuItem?.title = "Chat-Empfang: Bereit"
+    case "bootstrapping":
+      receptionMenuItem?.title = "Chat-Empfang: Wird eingerichtet"
+    case "degraded_retry":
+      receptionMenuItem?.title = "Chat-Empfang: Eingeschränkt"
+    default:
+      receptionMenuItem?.title = "Chat-Empfang: Nicht verfügbar"
+    }
     trafficMenuItem?.title =
       "Datenverkehr: ↑ \(stateBytesSentKb) KB · ↓ \(stateBytesRecvKb) KB · \(statePendingOutbound) wartend"
     syncMenuItem?.isEnabled = stateUnlocked && stateNetwork == "online"
@@ -381,7 +425,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       return
     }
 
-    let isPulsingTraffic = Date() < trafficPulseUntil
+    let isPulsingTraffic = stateNetwork == "online" && Date() < trafficPulseUntil
     let symbolName: String
     if !stateUnlocked {
       symbolName = "lock.shield"
@@ -390,13 +434,10 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     } else if isPulsingTraffic {
       symbolName =
         animPhase ? "arrow.up.arrow.down.circle.fill" : "checkmark.shield.fill"
-    } else if stateNetwork == "connecting"
-      || stateReachability == "bootstrapping"
-      || stateReachability == "degraded_retry"
-    {
+    } else if stateNetwork == "connecting" {
       symbolName =
         animPhase ? "antenna.radiowaves.left.and.right" : "circle.dotted"
-    } else if stateNetwork == "online" && stateReachability == "published" {
+    } else if stateNetwork == "online" {
       symbolName = "checkmark.shield.fill"
     } else if stateNetwork == "error" {
       symbolName = "exclamationmark.shield.fill"

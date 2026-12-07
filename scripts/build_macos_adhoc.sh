@@ -6,7 +6,7 @@ export LIBCLANG_PATH="${LIBCLANG_PATH:-/opt/homebrew/opt/llvm/lib}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT/app"
-DIST_DIR="$ROOT/dist"
+DIST_DIR="${SUBROSA_DIST_DIR:-$ROOT/dist}"
 ENTITLEMENTS="$APP_DIR/macos/Runner/Release.entitlements"
 UNIVERSAL=0
 
@@ -16,8 +16,8 @@ fi
 
 echo "==> [1/6] Baue subrosa-core (Release)..."
 if [[ "$UNIVERSAL" -eq 1 ]]; then
-  cargo build --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml" --target aarch64-apple-darwin
-  cargo build --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml" --target x86_64-apple-darwin
+  cargo build --locked --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml" --target aarch64-apple-darwin
+  cargo build --locked --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml" --target x86_64-apple-darwin
   mkdir -p "$ROOT/target/release"
   lipo -create \
     "$ROOT/target/aarch64-apple-darwin/release/libsubrosa_core.dylib" \
@@ -25,7 +25,7 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
     -output "$ROOT/target/release/libsubrosa_core.dylib"
   ARCHIVE_ARCH="universal"
 else
-  cargo build --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml"
+  cargo build --locked --release --manifest-path "$ROOT/core/subrosa-core/Cargo.toml"
   ARCHIVE_ARCH="$(uname -m)"
 fi
 
@@ -37,7 +37,8 @@ fi
 
 echo "==> [2/6] Baue Flutter macOS-App (Release)..."
 cd "$APP_DIR"
-flutter build macos --release
+flutter pub get --enforce-lockfile
+flutter build macos --release --no-pub
 
 APP_PATH="$APP_DIR/build/macos/Build/Products/Release/Subrosa.app"
 if [[ ! -d "$APP_PATH" ]]; then
@@ -76,36 +77,60 @@ if [[ -f "$APP_PATH/Contents/Resources/subrosa-pt" ]]; then
   check_otool_clean "$APP_PATH/Contents/Resources/subrosa-pt"
 fi
 
-echo "==> [5/6] Signiere Subrosa.app ad-hoc (kein Apple-Developer-Abo erforderlich)..."
-xattr -cr "$APP_PATH"
-codesign --force --sign - "$APP_PATH/Contents/Frameworks/libsubrosa_core.dylib"
-if [[ -f "$APP_PATH/Contents/Resources/subrosa-pt" ]]; then
-  codesign --force --sign - "$APP_PATH/Contents/Resources/subrosa-pt"
+echo "==> [5/6] Signiere und prüfe das macOS-App-Bundle..."
+signing_identity="${SUBROSA_CODESIGN_IDENTITY:--}"
+notary_profile="${SUBROSA_NOTARY_PROFILE:-}"
+if [[ "$signing_identity" == "-" && -n "$notary_profile" ]]; then
+  echo "Für Apple-Notarisierung wird eine Developer-ID-Signatur benötigt." >&2
+  exit 1
 fi
+
+sign_args=(--force --sign "$signing_identity")
+if [[ "$signing_identity" != "-" ]]; then
+  sign_args+=(--options runtime --timestamp)
+fi
+if [[ -n "${SUBROSA_SIGNING_KEYCHAIN:-}" ]]; then
+  sign_args+=(--keychain "$SUBROSA_SIGNING_KEYCHAIN")
+fi
+
+xattr -cr "$APP_PATH"
 find "$APP_PATH/Contents/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | \
-  while IFS= read -r -d '' fw; do
-    codesign --force --sign - "$fw"
+  while IFS= read -r -d '' component; do
+    codesign "${sign_args[@]}" "$component"
   done
-codesign --force --deep --sign - --entitlements "$ENTITLEMENTS" "$APP_PATH"
+if [[ -f "$APP_PATH/Contents/Resources/subrosa-pt" ]]; then
+  codesign "${sign_args[@]}" "$APP_PATH/Contents/Resources/subrosa-pt"
+fi
+codesign "${sign_args[@]}" --entitlements "$ENTITLEMENTS" "$APP_PATH"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "==> [6/6] Erzeuge portables ZIP-Archiv..."
 mkdir -p "$DIST_DIR"
-ZIP_PATH="$DIST_DIR/Subrosa-macos-$ARCHIVE_ARCH.zip"
-rm -f "$ZIP_PATH"
-ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+archive_dir="$(mktemp -d)"
+trap 'rm -r "$archive_dir"' EXIT
+ZIP_NAME="Subrosa-macos-$ARCHIVE_ARCH.zip"
+ZIP_PATH="$DIST_DIR/$ZIP_NAME"
+archive="$archive_dir/$ZIP_NAME"
+ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$archive"
 
-cat <<EOF
+if [[ -n "$notary_profile" ]]; then
+  notary_args=(--keychain-profile "$notary_profile")
+  if [[ -n "${SUBROSA_SIGNING_KEYCHAIN:-}" ]]; then
+    notary_args+=(--keychain "$SUBROSA_SIGNING_KEYCHAIN")
+  fi
+  xcrun notarytool submit "$archive" "${notary_args[@]}" --wait
+  xcrun stapler staple "$APP_PATH"
+  xcrun stapler validate "$APP_PATH"
+  codesign --verify --deep --strict "$APP_PATH"
+  archive="$archive_dir/notarized.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$archive"
+fi
 
-Fertig!
-  App-Bundle: $APP_PATH
-  Archiv:     $ZIP_PATH
+mv "$archive" "$ZIP_PATH"
+(cd "$DIST_DIR" && shasum -a 256 "$ZIP_NAME" > SHA256SUMS.txt)
 
-Starten auf einem zweiten Mac (ohne Apple-Developer-Signatur):
-  1. Archiv entpacken:
-       unzip Subrosa-macos-$ARCHIVE_ARCH.zip
-  2. Quarantäne-Attribut nach Transfer entfernen:
-       xattr -cr Subrosa.app
-  3. Subrosa.app per Doppelklick (oder Rechtsklick -> Öffnen) starten.
-
-EOF
+echo "App-Bundle: $APP_PATH"
+echo "Archiv: $ZIP_PATH"
+if [[ "$signing_identity" == "-" ]]; then
+  echo "Lokaler Ad-hoc-Build. Beim Übertragen auf einen anderen Mac gelten die Installationshinweise im README."
+fi

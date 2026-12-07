@@ -242,27 +242,27 @@ async fn run_two_peer_tor_conversation(
     let bob_state = bob_dir.path().join("arti-state");
     let bob_cache = bob_dir.path().join("arti-cache");
 
-    let (alice_transport, bob_transport) = tokio::time::timeout(
-        Duration::from_secs(180),
-        async {
-            tokio::try_join!(
-                SubrosaTransport::start(
-                    &alice_state,
-                    &alice_cache,
-                    &alice_net,
-                    "subrosa-alice",
-                    alice_tx,
-                ),
-                SubrosaTransport::start(
-                    &bob_state,
-                    &bob_cache,
-                    &bob_net,
-                    "subrosa-bob",
-                    bob_tx,
-                )
-            )
-        },
-    )
+    let start_bob = || {
+        SubrosaTransport::start(
+            &bob_state,
+            &bob_cache,
+            &bob_net,
+            "subrosa-bob",
+            bob_tx.clone(),
+        )
+    };
+    let (alice_transport, bob_transport) = tokio::time::timeout(Duration::from_secs(180), async {
+        tokio::try_join!(
+            SubrosaTransport::start(
+                &alice_state,
+                &alice_cache,
+                &alice_net,
+                "subrosa-alice",
+                alice_tx,
+            ),
+            start_bob(),
+        )
+    })
     .await
     .map_err(|_| SubrosaError::Transport("timed out bootstrapping Tor clients".into()))??;
 
@@ -300,8 +300,16 @@ async fn run_two_peer_tor_conversation(
     let conv_id =
         start_direct_chat_by_invite(&mut alice, &mut bob, &alice_transport, &bob_transport).await?;
 
-    // 2. Alice -> Bob PQ-hybrid + MLS 4-KB-padded text message over live Tor.
-    alice.queue_text_message(&conv_id, "Hallo Bob über Subrosa PQ-MLS!")?;
+    if alice_net.proxy.is_none() {
+        bob_transport.pause_until_path_returns();
+    }
+    let queued = alice.queue_text_message(&conv_id, "Hallo Bob über Subrosa PQ-MLS!")?;
+    if alice_net.proxy.is_none() {
+        // Use the same wake path as the desktop integration, preserving the receiver identity.
+        let endpoint = bob_transport.local_endpoint().clone();
+        bob_transport.wake_after_path_change();
+        assert_eq!(bob_transport.local_endpoint(), &endpoint);
+    }
     flush_with_tor_retries(&alice, &alice_transport).await?;
     assert!(matches!(
         recv_and_process(&bob, &mut bob_rx).await?,
@@ -311,6 +319,7 @@ async fn run_two_peer_tor_conversation(
     let bob_msgs = bob.storage().list_messages(&conv_id)?;
     assert_eq!(bob_msgs.len(), 1);
     assert_eq!(bob_msgs[0].body_text, "Hallo Bob über Subrosa PQ-MLS!");
+    assert_eq!(bob_msgs[0].message_id, queued);
 
     // 3. Bob -> Alice reply over live Tor.
     bob.queue_text_message(&conv_id, "Antwort von Bob über denselben Tunnel!")?;

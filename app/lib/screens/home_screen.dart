@@ -66,6 +66,21 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       onOpenConnectionView: _openConnectionMonitor,
       onLockProfile: _lock,
+      onNetworkPathChanged: (bool available) async {
+        if (!mounted) {
+          return;
+        }
+        try {
+          await api.handleSystemNetworkChange(available: available);
+          if (mounted) {
+            await _refreshAll();
+          }
+        } catch (error) {
+          if (mounted) {
+            setState(() => _bannerMessage = error.toString());
+          }
+        }
+      },
       onWindowVisibilityChanged: (bool isVisible) {
         if (!mounted) {
           return;
@@ -287,6 +302,17 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(
         () => _bannerMessage = 'Profil & Datenschutzeinstellungen aktualisiert.',
       );
+    }
+  }
+
+  Future<void> _retryOutgoing(String messageId) async {
+    try {
+      await api.retryOutgoingMessage(messageId: messageId);
+      await _refreshAll();
+    } catch (error) {
+      if (mounted) {
+        setState(() => _bannerMessage = error.toString());
+      }
     }
   }
 
@@ -532,27 +558,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildSidebarHeader(ColorScheme scheme) {
     final (String label, Color bg, Color fg) = switch (_status.networkState) {
-      'online' => switch (_status.reachabilityState) {
-          'degraded_retry' => (
-              'Verbindung wird erneuert…',
-              const Color(0xFF453214),
-              const Color(0xFFFCD34D),
-            ),
-          'bootstrapping' => (
-              'Empfang wird eingerichtet…',
-              const Color(0xFF453214),
-              const Color(0xFFFCD34D),
-            ),
-          _ => (
-              'Online',
-              const Color(0xFF134E3A),
-              const Color(0xFF6EE7B7),
-            ),
-        },
+      'online' => (
+          'Online',
+          const Color(0xFF134E3A),
+          const Color(0xFF6EE7B7),
+        ),
       'connecting' => (
-          'Bootstrapping',
-          const Color(0xFF453214),
-          const Color(0xFFFCD34D),
+          'Verbinde…',
+          const Color(0xFF1E3556),
+          const Color(0xFF93C5FD),
         ),
       'error' => ('Fehler', scheme.errorContainer, scheme.onErrorContainer),
       _ => ('Offline', scheme.surfaceContainerHighest, scheme.onSurfaceVariant),
@@ -836,6 +850,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       showSenderName:
                           conversation.uiKind == 'group' && !msg.isOutgoing,
                       readReceiptsEnabled: _status.readReceiptsEnabled,
+                      onRetry: () => _retryOutgoing(msg.messageId),
                       onResolvePaused: (bool resend) =>
                           _resolvePaused(msg.messageId, resend),
                     );
@@ -940,12 +955,14 @@ class _MessageBubble extends StatelessWidget {
     required this.showSenderName,
     required this.readReceiptsEnabled,
     required this.onResolvePaused,
+    required this.onRetry,
   });
 
   final api.MessageDto message;
   final bool showSenderName;
   final bool readReceiptsEnabled;
   final ValueChanged<bool> onResolvePaused;
+  final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -1007,14 +1024,15 @@ class _MessageBubble extends StatelessWidget {
 
     final bool isRead = readReceiptsEnabled && message.readAt != null;
     final bool isDelivered =
-        message.deliveryStatus == 'delivered' || message.deliveredAt != null;
+        message.deliveryDetail == null && message.deliveryStatus == 'delivered';
     final bool isFailed = message.deliveryStatus == 'failed';
+    final String? pendingLabel = outgoingQueueLabel(message);
     final Color metaColor =
         (mine ? scheme.onPrimaryContainer : scheme.onSurfaceVariant)
             .withValues(alpha: 0.78);
     final IconData statusIcon = isFailed
         ? Icons.error_outline
-        : ((isRead || isDelivered) ? Icons.done_all : Icons.done);
+        : ((isRead || isDelivered) ? Icons.done_all : Icons.schedule);
     final Color statusIconColor = isRead
         ? const Color(0xFF38BDF8)
         : (isFailed ? scheme.error : metaColor);
@@ -1073,7 +1091,7 @@ class _MessageBubble extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         Text(
-                          '$hh:$mm',
+                          pendingLabel == null ? '$hh:$mm' : '$hh:$mm · $pendingLabel',
                           style: TextStyle(fontSize: 11, color: metaColor),
                         ),
                         const SizedBox(width: 4),
@@ -1090,6 +1108,8 @@ class _MessageBubble extends StatelessWidget {
                     : '$hh:$mm',
                 style: TextStyle(fontSize: 11, color: metaColor),
               ),
+            if (mine && message.deliveryDetail == 'retry_available')
+              TextButton(onPressed: onRetry, child: const Text('Erneut versuchen')),
             if (isPaused) ...<Widget>[
               const SizedBox(height: 8),
               Wrap(

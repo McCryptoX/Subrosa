@@ -53,6 +53,30 @@ class _PassphraseTestApi implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _InvitationTestApi implements RustLibApi {
+  String _state = 'active';
+
+  @override
+  Future<List<api.InvitationStatusDto>> crateApiListInvitations() async =>
+      <api.InvitationStatusDto>[
+        api.InvitationStatusDto(
+          inviteId: 'inv-123456',
+          expiresAt: PlatformInt64Util.from(1893456000),
+          state: _state,
+        ),
+      ];
+
+  @override
+  Future<void> crateApiRevokeInvitation({required String inviteId}) async {
+    if (inviteId == 'inv-123456') {
+      _state = 'revoked';
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   testWidgets(
     'UnlockScreen renders neutral German setup & backup restore UI cleanly',
@@ -172,10 +196,11 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('Overlay-Verbindung & Schaltkreis'), findsOneWidget);
-      expect(find.text('SCHALTKREIS AKTIV'), findsOneWidget);
-      expect(find.text('100 %'), findsOneWidget);
+      expect(find.text('Online'), findsOneWidget);
+      expect(find.text('Chats: Bereit'), findsOneWidget);
+      expect(find.text('Netzwerk bereit'), findsOneWidget);
       expect(find.text('412 ms'), findsOneWidget);
-      expect(find.text('Live-Ereignisprotokoll'), findsOneWidget);
+      expect(find.text('Ereignisprotokoll'), findsOneWidget);
       expect(
         find.text('4 KB verschlüsselt zugestellt (412 ms)'),
         findsOneWidget,
@@ -340,6 +365,105 @@ void main() {
   );
 
   testWidgets(
+    'Endpoint recovery leaves the online badge green and shows receive status separately',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      Future<void> render(String networkState, String mainEndpointState) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ConnectionMonitorPanel(
+                telemetry: api.ConnectionTelemetryDto(
+                  networkState: networkState,
+                  bootstrapPercent: 100,
+                  bootstrapPhase: 'Verbindungskern bereit',
+                  mainEndpointState: mainEndpointState,
+                  mainEndpointSinceUnix: PlatformInt64Util.from(
+                    DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                  ),
+                  mainEndpointProblem: mainEndpointState == 'degraded_retry'
+                      ? 'Die Veröffentlichung im Netzwerk ist fehlgeschlagen.'
+                      : null,
+                  inviteEndpointState: 'published',
+                  transportMode: 'direct',
+                  proxyActive: false,
+                  framesSent: BigInt.zero,
+                  framesReceived: BigInt.zero,
+                  bytesSentPadded: BigInt.zero,
+                  bytesReceivedPadded: BigInt.zero,
+                  pendingOutbound: 0,
+                  events: const <api.ConnectionEventDto>[],
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await render('online', 'degraded_retry');
+      final Finder onlineBadge = find.text('Online');
+      expect(onlineBadge, findsOneWidget);
+      expect(
+        tester.widget<Text>(onlineBadge).style?.color,
+        const Color(0xFF34D399),
+      );
+      expect(find.text('Chats: Eingeschränkt'), findsOneWidget);
+      expect(find.textContaining('Einladungen: Bereit'), findsOneWidget);
+      expect(find.textContaining('erneuert'), findsNothing);
+      expect(find.textContaining('Eingeschränkt seit'), findsOneWidget);
+      expect(
+        find.textContaining('Veröffentlichung im Netzwerk ist fehlgeschlagen'),
+        findsOneWidget,
+      );
+
+      await render('online', 'bootstrapping');
+      expect(onlineBadge, findsOneWidget);
+      expect(find.text('Chats: Wird eingerichtet'), findsOneWidget);
+
+      await render('connecting', 'bootstrapping');
+      expect(onlineBadge, findsNothing);
+      expect(find.textContaining('Verbinde…'), findsOneWidget);
+
+      await render('error', 'offline');
+      expect(onlineBadge, findsNothing);
+      expect(find.text('Verbindungsfehler'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      _assertNoForbiddenOpsecTerms(tester);
+    },
+  );
+
+  testWidgets('An open invitation can be withdrawn from the list', (
+    WidgetTester tester,
+  ) async {
+    RustLib.initMock(api: _InvitationTestApi());
+    addTearDown(RustLib.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showMyInviteDialog(context),
+              child: const Text('Einladungen öffnen'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Einladungen öffnen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gültig'), findsOneWidget);
+    await tester.tap(find.text('Zurückziehen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Zurückgezogen'), findsOneWidget);
+    expect(find.text('Zurückziehen'), findsNothing);
+    await tester.tap(find.text('Schließen'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
     'ConnectionMonitorDialogFrame shows offline manual sync state cleanly',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1280, 900);
@@ -381,6 +505,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 100));
 
+      expect(find.text('Offline'), findsOneWidget);
       expect(find.text('Offline – manuell synchronisieren'), findsOneWidget);
       expect(find.text('WebTunnel-Brücke · Proxy'), findsWidgets);
       await tester.tap(find.text('Synchronisieren'));

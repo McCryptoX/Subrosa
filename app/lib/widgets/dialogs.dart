@@ -138,126 +138,166 @@ class _MyInviteDialog extends StatefulWidget {
 }
 
 class _MyInviteDialogState extends State<_MyInviteDialog> {
-  String? _token;
+  api.CreatedInvitationDto? _created;
+  List<api.InvitationStatusDto> _invitations = <api.InvitationStatusDto>[];
   String? _error;
-  bool _loading = true;
+  bool _busy = false;
+  bool _reading = false;
   bool _copied = false;
+  Timer? _poll;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _reload();
+    _poll = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (!_busy) {
+        _reload();
+      }
+    });
   }
 
-  Future<void> _load() async {
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    if (_reading) {
+      return;
+    }
+    _reading = true;
     try {
-      final String invite = await api.createOneTimeInvite(ttlHours: 24);
-      if (!mounted) {
-        return;
+      final List<api.InvitationStatusDto> rows = await api.listInvitations();
+      if (mounted) {
+        setState(() {
+          _invitations = rows;
+          if (!rows.any((row) => row.inviteId == _created?.inviteId && row.state == 'active')) {
+            _created = null;
+          }
+        });
       }
-      setState(() {
-        _token = invite;
-        _loading = false;
-      });
-    } catch (e) {
-      if (!mounted) {
-        return;
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = _cleanError(error));
       }
+    } finally {
+      _reading = false;
+    }
+  }
+
+  Future<void> _perform(Future<void> Function() action) async {
+    if (_busy || _reading) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await action();
+      if (mounted) {
+        await _reload();
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = _cleanError(error));
+        await _reload();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _create() => _perform(() async {
+    final api.CreatedInvitationDto invite = await api.createOneTimeInvite(ttlHours: 24);
+    if (mounted) {
       setState(() {
-        _error = _cleanError(e);
-        _loading = false;
+        _created = invite;
+        _copied = false;
       });
     }
+  });
+
+  String _shortId(String id) => id.length >= 10 ? id.substring(4, 10) : id;
+
+  String _expiry(BuildContext context, api.InvitationStatusDto invite) {
+    final DateTime local = DateTime.fromMillisecondsSinceEpoch(invite.expiresAt.toInt() * 1000);
+    final MaterialLocalizations dates = MaterialLocalizations.of(context);
+    return '${dates.formatShortDate(local)}, ${dates.formatTimeOfDay(TimeOfDay.fromDateTime(local))}';
   }
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final api.CreatedInvitationDto? created = _created;
     return AlertDialog(
-      title: const Text('Einmalige Kontakt-Einladung'),
+      title: const Text('Einmal-Einladungen'),
       content: SizedBox(
         width: 520,
-        child: _loading
-            ? const Padding(
-                padding: EdgeInsets.all(24),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            : _error != null
-                ? Text(_error!, style: TextStyle(color: scheme.error))
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Text(
-                        'Kompaktes Einmal-Token (QR-kompatibel): Das vollständige Schlüsselpaket wird erst beim Einlösen direkt Ende-zu-Ende-verschlüsselt von deinem Gerät abgerufen. Lass Subrosa geöffnet (oder in der Menüleiste aktiv), bis dein Kontakt die Einladung angenommen hat.',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: <Widget>[
-                          Chip(
-                            visualDensity: VisualDensity.compact,
-                            avatar: const Icon(Icons.qr_code_2, size: 15),
-                            label: Text(
-                              'Kurzformat (${(_token ?? '').length} Zeichen)',
-                              style: const TextStyle(fontSize: 11.5),
-                            ),
-                          ),
-                          const Chip(
-                            visualDensity: VisualDensity.compact,
-                            avatar: Icon(Icons.schedule, size: 15),
-                            label: Text(
-                              '24 Stunden gültig',
-                              style: TextStyle(fontSize: 11.5),
-                            ),
-                          ),
-                          const Chip(
-                            visualDensity: VisualDensity.compact,
-                            avatar: Icon(Icons.looks_one_outlined, size: 15),
-                            label: Text(
-                              'Einmalig einlösbar',
-                              style: TextStyle(fontSize: 11.5),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: scheme.surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: SelectableText(
-                          _token ?? '',
-                          maxLines: 6,
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                    ],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (_error case final String error)
+                Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              if (_busy) const LinearProgressIndicator(),
+              if (created != null) ...<Widget>[
+                const Text('Teile den Code und lass Subrosa geöffnet, bis deine Einladung eingelöst wurde.'),
+                const SizedBox(height: 8),
+                SelectableText(created.token),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    icon: Icon(_copied ? Icons.check : Icons.copy),
+                    label: Text(_copied ? 'Kopiert' : 'Code kopieren'),
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: created.token));
+                      if (mounted) {
+                        setState(() => _copied = true);
+                      }
+                    },
                   ),
+                ),
+                const Divider(),
+              ],
+              if (_invitations.isEmpty && !_reading)
+                const Text('Keine Einladungen vorhanden.'),
+              for (final api.InvitationStatusDto invite in _invitations)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(switch (invite.state) {
+                    'active' => 'Gültig',
+                    'used' => 'Eingelöst',
+                    'revoked' => 'Zurückgezogen',
+                    _ => 'Abgelaufen',
+                  }),
+                  subtitle: Text('Ablauf: ${_expiry(context, invite)} · Code ${_shortId(invite.inviteId)}'),
+                  trailing: invite.state == 'active'
+                      ? TextButton(
+                          onPressed: _busy ? null : () => _perform(
+                            () => api.revokeInvitation(inviteId: invite.inviteId),
+                          ),
+                          child: const Text('Zurückziehen'),
+                        )
+                      : null,
+                ),
+            ],
+          ),
+        ),
       ),
       actions: <Widget>[
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Schließen'),
         ),
-        if (_token != null)
-          FilledButton.icon(
-            icon: Icon(_copied ? Icons.check : Icons.copy),
-            label: Text(_copied ? 'Kopiert' : 'Kopieren'),
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: _token!));
-              if (mounted) {
-                setState(() => _copied = true);
-              }
-            },
-          ),
+        FilledButton(
+          onPressed: _busy ? null : _create,
+          child: const Text('Neue Einladung'),
+        ),
       ],
     );
   }
@@ -1140,6 +1180,18 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
   }
 }
 
+/// Describes the local delivery queue state for an outgoing message.
+String? outgoingQueueLabel(api.MessageDto message) => switch (message.deliveryDetail) {
+  'waiting_for_peer' => 'Wartet auf Gegenstelle',
+  'stored_locally' => 'Lokal gespeichert',
+  'retry_available' || 'failed' => 'Versand fehlgeschlagen',
+  _ => switch (message.deliveryStatus) {
+    'queued' => 'Lokal gespeichert',
+    'failed' => 'Versand fehlgeschlagen',
+    _ => null,
+  },
+};
+
 /// Shows exact delivery (`Zugestellt`) and read (`Gesehen`) timestamps for an outgoing message.
 Future<void> showMessageReceiptDialog(
   BuildContext context, {
@@ -1204,7 +1256,9 @@ class _MessageReceiptDialog extends StatelessWidget {
     }
 
     final String deliveredText;
-    if (message.deliveredAt != null) {
+    if (outgoingQueueLabel(message) case final String status) {
+      deliveredText = status;
+    } else if (message.deliveredAt != null) {
       deliveredText = _formatTimestamp(message.deliveredAt!.toInt());
     } else if (isDelivered) {
       deliveredText = 'Bestätigt';
@@ -1252,7 +1306,7 @@ class _MessageReceiptDialog extends StatelessWidget {
               _ReceiptRow(
                 icon: Icons.schedule,
                 iconColor: scheme.onSurfaceVariant,
-                label: 'Gesendet',
+                label: outgoingQueueLabel(message) == null ? 'Gesendet' : 'Gespeichert',
                 value: sentText,
               ),
             ],

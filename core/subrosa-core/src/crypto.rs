@@ -174,8 +174,8 @@ fn unbiased_jitter_blocks() -> usize {
 
 /// Computes the coarse bucketed + jittered 4-KB block count for `min_total` raw bytes.
 ///
-/// Rounds `min_total` up to a multiple of [`ENVELOPE_BUCKET_BLOCKS`] (`16 KB` steps, minimum
-/// `4` blocks) and adds `jitter_blocks` (`0..=MAX_ENVELOPE_JITTER_BLOCKS`).
+/// Rounds `min_total` up to a multiple of [`ENVELOPE_BUCKET_BLOCKS`] (40 KiB per bucket,
+/// at least one bucket) and adds `jitter_blocks` (`0..=MAX_ENVELOPE_JITTER_BLOCKS`).
 ///
 /// # Errors
 /// Returns [`SubrosaError::Padding`] on arithmetic overflow.
