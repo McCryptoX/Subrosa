@@ -23,9 +23,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: x86_64-pc-windows-msvc
+      - name: Install Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup override set 1.100.1
 
       - uses: subosito/flutter-action@v2
         with:
