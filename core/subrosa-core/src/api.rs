@@ -19,16 +19,17 @@ use crate::{
     crypto::compute_verification_code,
     engine::{PENDING_ENDPOINT_PLACEHOLDER, SubrosaEngine},
     error::{Result, SubrosaError},
-    identity::compute_verification_emojis,
+    identity::{COMPACT_INVITE_PREFIX, compute_verification_emojis},
     keystore::{Argon2Params, Argon2idMasterPasswordProvider},
     queue::{
         OutboundAttemptResult, PreparedTarget, finalize_outbound_batch, prepare_due_outbound_batch,
     },
     storage::{ConversationRecord, MessageRecord, current_unix_ts},
     transport::{
-        ConnectionTelemetryState, EndpointHandle, InviteFrameVerdict, NetworkConfig, ProxyConfig,
-        ReachabilityState, SharedTelemetry, SubrosaTransport, TransportMode, build_proxy_protocol,
-        default_lyrebird_path, parse_bridge_line,
+        ConnectionTelemetryState, EndpointHandle, InviteFrameVerdict, InviteStreamExchange,
+        InviteStreamReply, NetworkConfig, ProxyConfig, ReachabilityState, SharedTelemetry,
+        SubrosaTransport, TransportMode, build_proxy_protocol, default_lyrebird_path,
+        parse_bridge_line,
     },
 };
 
@@ -256,7 +257,7 @@ struct NetworkRuntimeState {
     last_error: Option<String>,
     transport: Option<Arc<SubrosaTransport>>,
     telemetry: SharedTelemetry,
-    invite_tx: Option<mpsc::Sender<InviteFrameVerdict>>,
+    invite_tx: Option<mpsc::Sender<InviteStreamExchange>>,
     invite_generation: u64,
     bg_tasks: Vec<JoinHandle<()>>,
     generation: u64,
@@ -624,7 +625,7 @@ async fn bootstrap_network_task(
     telemetry: SharedTelemetry,
 ) {
     let (incoming_tx, incoming_rx) = mpsc::channel::<InviteFrameVerdict>(128);
-    let (invite_tx, invite_rx) = mpsc::channel::<InviteFrameVerdict>(32);
+    let (invite_tx, invite_rx) = mpsc::channel::<InviteStreamExchange>(32);
 
     let Some(start_result) = start_transport_with_retry(
         generation,
@@ -654,7 +655,10 @@ async fn bootstrap_network_task(
                 }
             }
 
-            if let Err(e) = transport.ensure_invite_endpoint(1, invite_tx.clone()).await {
+            if let Err(e) = transport
+                .ensure_invite_exchange_endpoint(1, invite_tx.clone())
+                .await
+            {
                 warn!(error = %e, "failed pre-warming invite endpoint");
             }
 
@@ -697,7 +701,7 @@ async fn bootstrap_network_task(
 fn spawn_network_loops(
     transport: &Arc<SubrosaTransport>,
     mut incoming_rx: mpsc::Receiver<InviteFrameVerdict>,
-    mut invite_rx: mpsc::Receiver<InviteFrameVerdict>,
+    mut invite_rx: mpsc::Receiver<InviteStreamExchange>,
 ) -> Vec<JoinHandle<()>> {
     let inbound_task = tokio::spawn(async move {
         while let Some((frame, verdict_tx)) = incoming_rx.recv().await {
@@ -730,18 +734,18 @@ fn spawn_network_loops(
 
     let invite_task = tokio::spawn(async move {
         while let Some((frame, verdict_tx)) = invite_rx.recv().await {
-            let accepted = {
+            let reply = {
                 let prof_guard = session().profile.lock().await;
                 if let Some(ref unlocked) = *prof_guard {
                     unlocked
                         .engine
-                        .process_incoming_invite_frame(&frame)
-                        .unwrap_or(false)
+                        .handle_incoming_invite_exchange(&frame)
+                        .unwrap_or(InviteStreamReply::SilentDrop)
                 } else {
-                    false
+                    InviteStreamReply::SilentDrop
                 }
             };
-            let _ = verdict_tx.send(accepted);
+            let _ = verdict_tx.send(reply);
         }
     });
 
@@ -943,7 +947,7 @@ pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<Strin
     };
 
     let invite_ep = transport
-        .ensure_invite_endpoint(invite_gen, invite_tx)
+        .ensure_invite_exchange_endpoint(invite_gen, invite_tx)
         .await
         .map_err(sanitize_user_error)?;
     if let Err(e) = transport
@@ -960,7 +964,31 @@ pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<Strin
         .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
     unlocked
         .engine
-        .create_one_time_invite(&invite_ep, ttl_secs)
+        .create_compact_one_time_invite(&invite_ep, ttl_secs)
+        .map(|(compact, _full)| compact)
+        .map_err(sanitize_user_error)
+}
+
+async fn resolve_invite_token_for_session(raw_token: &str) -> std::result::Result<String, String> {
+    let trimmed = raw_token.trim();
+    if !trimmed.starts_with(COMPACT_INVITE_PREFIX) {
+        return Ok(trimmed.to_owned());
+    }
+    let (compact, invite_ep, ephemeral_pq, req_frame) =
+        SubrosaEngine::prepare_compact_invite_fetch(trimmed, current_unix_ts())
+            .map_err(sanitize_user_error)?;
+    let transport = {
+        let net = session().network.lock().await;
+        net.transport.clone().ok_or_else(|| {
+            "Bitte verbinde dich zuerst mit dem Netzwerk, um das Schlüsselpaket dieser Einladung abzurufen."
+                .to_owned()
+        })?
+    };
+    let resp_frame = transport
+        .exchange_invite_frame(&invite_ep, &req_frame)
+        .await
+        .map_err(sanitize_user_error)?;
+    SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral_pq, &resp_frame)
         .map_err(sanitize_user_error)
 }
 
@@ -999,6 +1027,8 @@ pub async fn add_contact_and_start_chat(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
 
+    let resolved_token = resolve_invite_token_for_session(&bundle_token).await?;
+
     let (conversation_id, contact_name, safety_code) = {
         let mut guard = session().profile.lock().await;
         let unlocked = guard
@@ -1006,7 +1036,7 @@ pub async fn add_contact_and_start_chat(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .accept_invite_or_bundle_and_start_chat(&bundle_token, custom_title.as_deref())
+            .accept_invite_or_bundle_and_start_chat(&resolved_token, custom_title.as_deref())
             .map_err(sanitize_user_error)?
     };
 
@@ -1101,6 +1131,10 @@ pub async fn create_group_chat(
     invite_tokens: Vec<String>,
 ) -> std::result::Result<GroupCreatedDto, String> {
     let clean_title = title.trim().to_owned();
+    let mut resolved_tokens = Vec::with_capacity(invite_tokens.len());
+    for raw in &invite_tokens {
+        resolved_tokens.push(resolve_invite_token_for_session(raw).await?);
+    }
     let (conversation_id, member_count) = {
         let mut guard = session().profile.lock().await;
         let unlocked = guard
@@ -1108,7 +1142,7 @@ pub async fn create_group_chat(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .create_group_from_invites(&clean_title, &invite_tokens)
+            .create_group_from_invites(&clean_title, &resolved_tokens)
             .map_err(sanitize_user_error)?
     };
     trigger_background_flush();
@@ -1128,6 +1162,7 @@ pub async fn add_group_member(
     conversation_id: String,
     invite_token: String,
 ) -> std::result::Result<String, String> {
+    let resolved_token = resolve_invite_token_for_session(&invite_token).await?;
     let added_name = {
         let mut guard = session().profile.lock().await;
         let unlocked = guard
@@ -1135,7 +1170,7 @@ pub async fn add_group_member(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .add_member_to_group_by_invite(&conversation_id, &invite_token)
+            .add_member_to_group_by_invite(&conversation_id, &resolved_token)
             .map_err(sanitize_user_error)?
     };
     trigger_background_flush();
@@ -1588,9 +1623,24 @@ fn sanitize_user_error(err: SubrosaError) -> String {
             "target_not_group" => {
                 "Neue Mitglieder können nur zu Gruppen hinzugefügt werden.".into()
             }
-            _ => "Die Einladung oder Datei konnte nicht gelesen werden (oder ist abgelaufen)."
+            "invite expired" | "invite_expired" => {
+                "Diese Einmal-Einladung ist abgelaufen (24-Stunden-Frist überschritten). Bitte eine neue Einladung anfordern.".into()
+            }
+            "invite_expired_or_consumed" => {
+                "Diese Einmal-Einladung wurde bereits eingelöst, ist abgelaufen oder die Gegenstelle ist aktuell offline.".into()
+            }
+            "invite_pin_mismatch" | "invite_binding_mismatch" => {
+                "Sicherheitswarnung: Identitäts-Prüfsumme der Gegenstelle stimmt nicht mit der Einladung überein (abgebrochen).".into()
+            }
+            "compact_invite_requires_fetch" => {
+                "Bitte verbinde dich mit dem Netzwerk, um das Schlüsselpaket dieser Kurz-Einladung abzurufen.".into()
+            }
+            _ => "Die Einladung oder Datei konnte nicht gelesen werden (bitte Format prüfen)."
                 .into(),
         },
+        SubrosaError::Padding(msg) if msg.contains("16 KB") => {
+            "Nachricht ist zu lang (maximal 16 KB Text pro Nachricht).".into()
+        }
         SubrosaError::Padding(_) | SubrosaError::Crypto(_) | SubrosaError::Mls(_) => {
             "Kryptographischer Protokollfehler.".into()
         }

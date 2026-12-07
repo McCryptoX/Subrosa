@@ -1072,6 +1072,45 @@ impl Storage {
     ///
     /// # Errors
     /// Returns [`SubrosaError::Storage`] on SQL failure.
+    /// Looks up an active, unconsumed, non-expired single-use invite by `secret_hash` WITHOUT
+    /// marking it consumed yet (used for pre-handshake `KeyPackage` + `DeviceCert` fetches).
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on SQL failure.
+    pub fn find_valid_invite_by_secret_hash(
+        &self,
+        secret_hash: &[u8],
+        now_unix: i64,
+    ) -> Result<Option<OneTimeInviteRecord>> {
+        self.conn
+            .query_row(
+                "SELECT invite_id, invite_secret_hash, invite_endpoint,
+                        mls_key_package_bytes, expires_at, consumed_at, created_at
+                 FROM one_time_invites
+                 WHERE invite_secret_hash = ?1
+                   AND consumed_at IS NULL
+                   AND expires_at >= ?2;",
+                params![secret_hash, now_unix],
+                |r| {
+                    Ok(OneTimeInviteRecord {
+                        invite_id: r.get(0)?,
+                        invite_secret_hash: r.get(1)?,
+                        invite_endpoint: r.get(2)?,
+                        mls_key_package_bytes: r.get(3)?,
+                        expires_at: r.get(4)?,
+                        consumed_at: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| SubrosaError::Storage(e.to_string()))
+    }
+
+    /// Atomically marks a valid, unconsumed, non-expired single-use invite consumed (`consumed_at = now_unix`).
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on SQL failure.
     pub fn consume_one_time_invite_by_secret_hash(
         &self,
         secret_hash: &[u8],
@@ -1751,7 +1790,14 @@ impl Storage {
             .execute(
                 "UPDATE outbound_queue
                  SET state = 'failed_permanent', last_error_code = 'paused_membership_changed'
-                 WHERE conversation_id = ?1 AND envelope_kind = 'application' AND state IN ('pending', 'in_flight');",
+                 WHERE conversation_id = ?1
+                   AND envelope_kind = 'application'
+                   AND state IN ('pending', 'in_flight')
+                   AND related_message_id IN (
+                       SELECT message_id FROM messages
+                       WHERE conversation_id = ?1
+                         AND delivery_status = 'paused_membership_changed'
+                   );",
                 params![conversation_id],
             )
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;

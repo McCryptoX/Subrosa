@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/McCryptoX/Subrosa/releases/latest">
-    <img src="https://img.shields.io/badge/Download-macOS%20Apple%20Silicon%20(v0.1.0--alpha.1)-10b981?style=flat-square&logo=apple" alt="Download macOS Binary" />
+    <img src="https://img.shields.io/badge/Download-macOS%20Apple%20Silicon%20(v0.1.0--alpha.2)-10b981?style=flat-square&logo=apple" alt="Download macOS Binary" />
   </a>
   <a href="Cargo.toml">
     <img src="https://img.shields.io/badge/Rust-2024%20(%E2%89%A5%201.92)-111827?style=flat-square&logo=rust" alt="Rust Edition 2024" />
@@ -44,7 +44,7 @@
 | :--- | :--- |
 | **Zero Central Infrastructure** | No relay servers, no discovery directories, no cloud backups, and no APNs/FCM push gateways. Direct P2P circuits over embedded [Arti](https://gitlab.torproject.org/tpo/core/arti) Tor v3 Onion Services. |
 | **Zero Metadata Footprint** | No phone numbers, emails, global usernames, or address book access. Accounts are generated 100% locally and offline. |
-| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption wrapped inside an outer static-per-device `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope aligned to 4,096-byte blocks (`k × 4,096 B`). |
+| **Dual Post-Quantum Defense** | Inner RFC 9420 MLS group encryption (sealing content + metadata) wrapped inside a rotatable outer `ML-KEM-1024 + X25519` + `AES-256-GCM` envelope with randomized `16–24 KB` coarse bucket padding. |
 | **Strict Text-Only Scope** | Plain text messages and encrypted control/receipt envelopes only — no images, files, codecs, link previews, or WebViews. |
 | **Hard Core / UI Boundary** | 100% of crypto, MLS, SQLCipher storage, and networking lives inside [`core/subrosa-core`](core/subrosa-core); [`app/`](app/) holds zero security or protocol logic. |
 
@@ -52,7 +52,7 @@
 
 ## Download & Install (macOS Apple Silicon)
 
-Pre-built, self-contained macOS (`arm64`) binaries are published under [**GitHub Releases (`v0.1.0-alpha.1`)**](https://github.com/McCryptoX/Subrosa/releases/latest) (all [Releases](https://github.com/McCryptoX/Subrosa/releases)). `libsubrosa_core.dylib` (`liblzma`, `SQLCipher`, `OpenSSL`) and `subrosa-pt` are statically bundled — **no Homebrew or developer tools are needed at runtime**.
+Pre-built, self-contained macOS (`arm64`) binaries are published under [**GitHub Releases (`v0.1.0-alpha.2`)**](https://github.com/McCryptoX/Subrosa/releases/latest) (all [Releases](https://github.com/McCryptoX/Subrosa/releases)). `libsubrosa_core.dylib` (`liblzma`, `SQLCipher`, `OpenSSL`) and `subrosa-pt` are statically bundled — **no Homebrew or developer tools are needed at runtime**.
 
 1. Download **`Subrosa-macos-arm64.zip`** and **`SHA256SUMS.txt`** from [**Latest Release**](https://github.com/McCryptoX/Subrosa/releases/latest).
 2. Open **Terminal** in your Downloads directory (`cd ~/Downloads`) and run:
@@ -84,7 +84,7 @@ open /Applications/Subrosa.app
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Zero-Metadata Identities** | 100% offline key generation, rotatable invite Onion listener, 256-bit single-use invites, silent drops for invalid handshakes, and 8-digit / 4-emoji verification codes. |
+| **Zero-Metadata Identities** | 100% offline key generation, rotatable invite Onion listener, QR-ready **189-character `subrosa://inv2/...` single-use invites** (with ephemeral PQ `KeyPackage` retrieval), silent drops, and 8-digit / 4-emoji verification codes. |
 | **Serverless 1:1 & Group Chats** | Full-mesh RFC 9420 MLS supporting 1:1 and 3+ participant groups with deterministic conflict resolution, leader cooldowns, and safe membership-change prompts. |
 | **E2EE Delivery & Read Receipts** | Interactive checkmarks (`✓`, `✓✓`, blue `✓✓`), click-to-open **Nachrichtenstatus** timestamps (*Gesehen*, *Zugestellt*, *Gesendet*), and Signal/Threema-style privacy toggle. |
 | **Clean Deletion** | Atomic local SQLCipher deletion of messages, queue entries, contact records, and MLS group state, rejecting future frames from deleted peers. |
@@ -95,8 +95,8 @@ open /Applications/Subrosa.app
 <details>
 <summary><strong>Deep Dive: Invites, Serverless MLS Fork Policy, Receipts & Backups</strong></summary>
 
-- **Single-Use Invites & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) active only while unconsumed invites remain. Each invite is shared as a copyable `subrosa://invite/...` text token (~20–25 KB base64url JSON carrying a 256-bit `invite_secret`, 24h TTL, full PQ `KeyPackage`, and dual-signed `DeviceCert`; compact ~120 B QR rendezvous tokens are planned for Phase 2). Missing, expired, or reused tokens are dropped silently without an ACK or oracle response.
-- **Safe Fork Resolution (`paused_membership_changed`):** Concurrent MLS commits over asynchronous circuits are ordered deterministically with a 60-second epoch-leader cooldown against reboot storms. If a losing-branch message encounters a membership change (`Add`/`Remove`) on the winning branch, Subrosa pauses auto-re-encryption and lets the user confirm or discard.
+- **QR-Ready Single-Use Invites (`subrosa://inv2/...`, 189 chars) & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) active only while unconsumed invites remain. Because full post-quantum MLS `KeyPackage`s + dual-signed `DeviceCert`s (~15–22 KB) exceed single-QR capacity, `subrosa://inv2/...` encodes a fixed 130-byte binary token (`189` chars total) containing the invite `.onion`, 256-bit `invite_secret`, 256-bit `SHA-512/256` `RootIdentityKey` pin, and 24h expiry. On redemption, the peer fetches the `KeyPackage` + `DeviceCert` over the invite Onion Service inside a one-shot ephemeral `ML-KEM-1024 + X25519` envelope and verifies both the out-of-band root-key pin and dual signatures (legacy `subrosa://invite/...` tokens remain accepted). Invalid, expired, or reused secrets trigger a 0-byte `SilentDrop` with zero oracle leakage.
+- **Safe Fork Resolution & Partition Tolerance (`paused_membership_changed`):** Concurrent MLS commits over asynchronous circuits are ordered deterministically with `out_of_order_tolerance = 64`, `max_past_epochs = 3`, `mls_epoch`-aware delayed-commit handling, and a 60-second epoch-leader cooldown against reboot storms. If an unsent queued message or losing-branch message encounters a membership change (`Add`/`Remove`), Subrosa pauses auto-re-encryption and lets the user confirm or discard.
 - **Reciprocal Read Receipts (`Lesebestätigungen senden`):** When disabled under **Profil & Datenschutz**, outgoing `WireEnvelope::ReadReceipt` messages are suppressed and incoming read timestamps are neither saved nor displayed as blue checkmarks (while MLS frames continue decrypting to preserve secret-tree synchronization).
 - **Portable Backups without Ratchet Reuse:** `*.subrosa-backup` files are encrypted with Argon2id (`128 MiB`, `t=4`, `p=4`) + HKDF-SHA512 + AES-256-GCM. Active ephemeral MLS ratchet keys and outbound queues are **never** exported. Upon restore, fresh device/MLS keys are generated, `sequence_number` increments, and signed `WireEnvelope::Reconnect` envelopes silently re-key peers without breaking verification.
 
@@ -121,7 +121,7 @@ flowchart TB
         API["api.rs<br/>Non-Blocking Lock Handoff"]
         Engine["engine.rs<br/>Invites, Messaging, Receipts, Re-Sync"]
         MLS["mls.rs (OpenMLS PQ 0x0906)<br/>Tie-Breaker &amp; Safe Fork Policy"]
-        Crypto["crypto.rs<br/>ML-KEM-1024 + X25519, AES-256-GCM, 4 KB Padding"]
+        Crypto["crypto.rs<br/>ML-KEM-1024 + X25519, AES-256-GCM, 16–24 KB Bucket Padding"]
         Identity["identity.rs &amp; backup.rs<br/>Ed25519 + ML-DSA-87 Root Keys, DeviceCert v2, Backups"]
         Queue["queue.rs &amp; storage.rs<br/>4 KB Offline Queue &amp; SQLCipher + OpenMLS SQLite"]
         Transport["transport.rs<br/>Arti 0.49 Tor v3, CGNAT Keepalive, Bridges, HTTP Proxy"]
@@ -152,11 +152,11 @@ Targeting **NSA CNSA 2.0** (algorithms) combined with **BSI TR-02102-1 (2026-01)
 
 | Layer | Standard / Target | Implementation (`core/subrosa-core`) |
 | :--- | :--- | :--- |
-| **Outer Hybrid KEM** | CNSA 2.0 + BSI Hybrid | Static-per-device `ML-KEM-1024` (FIPS 203) + `X25519` (RFC 7748 with `was_contributory()` check) + `HKDF-SHA512`; provides metadata shielding & hybrid defense-in-depth (**no** standalone FS — FS/PCS live inside MLS) |
-| **Group Ratchet & PFS/PCS** | RFC 9420 MLS + Experimental PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906` — experimental IETF `draft-ietf-mls-pq-ciphersuites` codepoint, not yet finalized by IANA) via OpenMLS + Libcrux |
+| **Outer Hybrid KEM** | CNSA 2.0 + BSI Hybrid | Per-frame sender-ephemeral `ML-KEM-1024` (FIPS 203) + `X25519` (RFC 7748 with `was_contributory()` check) + `HKDF-SHA512`; recipient device keys support live authenticated rotation (`WireEnvelope::TransportKeyUpdate`) while message contents & sender/timestamp metadata (`MlsApplicationPayload` v2) are sealed inside the ratcheted MLS layer |
+| **Group Ratchet & PFS/PCS** | RFC 9420 MLS + Experimental PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906` — experimental IETF `draft-ietf-mls-pq-ciphersuites` codepoint, not yet finalized by IANA) via OpenMLS + Libcrux (`out_of_order_tolerance = 64`, `max_past_epochs = 3`) |
 | **Hybrid Root & Cert Signatures** | BSI Hybrid + FIPS 204 | Dual signature `Ed25519 + ML-DSA-87` required on `RootIdentityKey` & `DeviceCert` v2 (`2,624 B` pubkey) |
 | **Authenticated Encryption** | 256-bit AEAD | `AES-256-GCM` with CSPRNG 96-bit nonces, 128-bit tags, and full header AAD |
-| **Traffic Analysis Shaping** | Block-Aligned Sizing | **4,096-byte block alignment (`k × 4,096 B`)** enforced at SQLite `CHECK` level. Short texts typically fit in `8 KB` (`k=2`), while handshakes/commits take `12–20+ KB` (`k=3–5+`), so block count `k` remains a coarse frame-class signal |
+| **Traffic Analysis Shaping** | Coarse Bucket + CSPRNG Jitter | **`16 KB` coarse bucket alignment + `0..=2 × 4 KB` unbiased CSPRNG jitter** (`{16, 20, 24} KB` overlapping distribution for receipts, standard texts, commits, invite fetches, and 1:1 welcomes; `16 KB` UTF-8 text cap) |
 | **Database at Rest** | Encrypted Local Store | `SQLCipher` (`AES-256-CBC`, pinned `HMAC_SHA512` & `PBKDF2_HMAC_SHA512`, `secure_delete = ON`) |
 | **Password KDF** | Memory-Hard KDF | `Argon2id` (`64 MiB`, `t=3`, `p=4` local; `128 MiB`, `t=4`, `p=4` backup; 256-bit random salt) |
 | **Memory & Code Hygiene** | Zero-Leak Rust Policy | `unsafe_code = "deny"`, `unwrap/expect/panic = "deny"`, `ZeroizeOnDrop`, `SecretBox`, `ConstantTimeEq`, redacted `Debug` |
@@ -215,7 +215,7 @@ Subrosa/
 ### Verification Suite
 
 ```zsh
-# Rust lints, unit tests (36 unit + 3 MLS chaos tests), and advisory audit
+# Rust lints, unit tests (40 unit + 4 MLS chaos tests), and advisory audit
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit

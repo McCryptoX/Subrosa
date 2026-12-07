@@ -5,7 +5,134 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/api.dart' as api;
 
-/// Generates and displays a time-limited, single-use `subrosa://invite/...` token.
+/// Evaluates passphrase strength for setup and backup dialogs (0 = empty, 1 = weak, 2 = good, 3 = strong).
+class PasswordStrengthInfo {
+  const PasswordStrengthInfo({
+    required this.level,
+    required this.label,
+    this.warning,
+  });
+
+  final int level;
+  final String label;
+  final String? warning;
+}
+
+PasswordStrengthInfo evaluatePasswordStrength(
+  String password, {
+  int recommendedMin = 12,
+}) {
+  if (password.isEmpty) {
+    return const PasswordStrengthInfo(level: 0, label: '');
+  }
+  final int len = password.runes.length;
+  int variety = 0;
+  if (RegExp(r'[a-z]').hasMatch(password)) {
+    variety++;
+  }
+  if (RegExp(r'[A-Z]').hasMatch(password)) {
+    variety++;
+  }
+  if (RegExp(r'[0-9]').hasMatch(password)) {
+    variety++;
+  }
+  if (RegExp(r'[^A-Za-z0-9]').hasMatch(password)) {
+    variety++;
+  }
+
+  if (len < recommendedMin) {
+    return PasswordStrengthInfo(
+      level: 1,
+      label: 'Passwort-Stärke: Schwach ($len Zeichen)',
+      warning:
+          'Unter $recommendedMin Zeichen ist anfälliger für Offline-Wörterbuchangriffe. Empfohlen ist eine längere Passphrase.',
+    );
+  }
+  if (len >= 16 && variety >= 2 || len >= 20) {
+    return const PasswordStrengthInfo(
+      level: 3,
+      label: 'Passwort-Stärke: Stark',
+    );
+  }
+  return const PasswordStrengthInfo(
+    level: 2,
+    label: 'Passwort-Stärke: Gut (16+ Zeichen für maximalen Schutz)',
+  );
+}
+
+/// Compact live passphrase strength bar without OpSec-sensitive terminology.
+class PasswordStrengthBar extends StatelessWidget {
+  const PasswordStrengthBar({
+    super.key,
+    required this.password,
+    this.recommendedMin = 12,
+  });
+
+  final String password;
+  final int recommendedMin;
+
+  @override
+  Widget build(BuildContext context) {
+    final PasswordStrengthInfo info = evaluatePasswordStrength(
+      password,
+      recommendedMin: recommendedMin,
+    );
+    if (info.level == 0) {
+      return const SizedBox.shrink();
+    }
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Color barColor = switch (info.level) {
+      1 => scheme.error,
+      2 => const Color(0xFFFBBF24),
+      _ => const Color(0xFF34D399),
+    };
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: List<Widget>.generate(3, (int idx) {
+              final bool active = idx < info.level;
+              return Expanded(
+                child: Container(
+                  height: 4,
+                  margin: EdgeInsets.only(right: idx < 2 ? 6 : 0),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? barColor
+                        : scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              );
+            }),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            info.label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: barColor,
+                  fontWeight: FontWeight.w600,
+                ),
+          ),
+          if (info.warning != null) ...<Widget>[
+            const SizedBox(height: 3),
+            Text(
+              info.warning!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontSize: 11.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Generates and displays a time-limited, single-use `subrosa://inv2/...` compact token.
 Future<void> showMyInviteDialog(BuildContext context) async {
   await showDialog<void>(
     context: context,
@@ -72,10 +199,41 @@ class _MyInviteDialogState extends State<_MyInviteDialog> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
                       Text(
-                        'Teile diese Einmal-Einladung über einen vertrauenswürdigen Zweitkanal. Sie ist 24 Stunden gültig und wird nach Annahme sofort ungültig.',
+                        'Kompaktes Einmal-Token (QR-kompatibel): Das vollständige Schlüsselpaket wird erst beim Einlösen direkt Ende-zu-Ende-verschlüsselt von deinem Gerät abgerufen. Lass Subrosa geöffnet (oder in der Menüleiste aktiv), bis dein Kontakt die Einladung angenommen hat.',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: <Widget>[
+                          Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: const Icon(Icons.qr_code_2, size: 15),
+                            label: Text(
+                              'Kurzformat (${(_token ?? '').length} Zeichen)',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                          const Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.schedule, size: 15),
+                            label: Text(
+                              '24 Stunden gültig',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                          const Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.looks_one_outlined, size: 15),
+                            label: Text(
+                              'Einmalig einlösbar',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
@@ -276,9 +434,45 @@ class _CreateGroupDialogState extends State<_CreateGroupDialog> {
                   label: const Text('Weiteres Mitglied'),
                 ),
               ),
+              if (_saving) ...<Widget>[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Prüfe Einladungen & rufe Schlüsselpakete verschlüsselt über das Netzwerk ab…',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (_error != null) ...<Widget>[
                 const SizedBox(height: 8),
-                Text(_error!, style: TextStyle(color: scheme.error)),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
               ],
             ],
           ),
@@ -395,13 +589,49 @@ class _AddGroupMemberDialogState extends State<_AddGroupMemberDialog> {
               minLines: 3,
               maxLines: 5,
               decoration: const InputDecoration(
-                labelText: 'Einladungs-Token (subrosa://invite/...)',
+                labelText: 'Einladungs-Token (subrosa://inv2/... oder subrosa://invite/...)',
                 border: OutlineInputBorder(),
               ),
             ),
+            if (_saving) ...<Widget>[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Rufe Schlüsselpaket ab & erneuere Gruppen-Epoche…',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (_error != null) ...<Widget>[
               const SizedBox(height: 10),
-              Text(_error!, style: TextStyle(color: scheme.error)),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: scheme.onErrorContainer),
+                ),
+              ),
             ],
           ],
         ),
@@ -492,7 +722,7 @@ class _AddContactDialogState extends State<_AddContactDialog> {
               minLines: 3,
               maxLines: 5,
               decoration: const InputDecoration(
-                labelText: 'Einladungs-Token (subrosa://invite/...)',
+                labelText: 'Einladungs-Token (subrosa://inv2/... oder subrosa://invite/...)',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -506,9 +736,47 @@ class _AddContactDialogState extends State<_AddContactDialog> {
                 border: OutlineInputBorder(),
               ),
             ),
+            if (_saving) ...<Widget>[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _tokenCtrl.text.trim().startsWith('subrosa://inv2/')
+                            ? 'Verbinde zur Gegenstelle & lade Schlüsselpaket Ende-zu-Ende-verschlüsselt…'
+                            : 'Prüfe Einladungs-Signatur & initialisiere Sitzung…',
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (_error != null) ...<Widget>[
               const SizedBox(height: 12),
-              Text(_error!, style: TextStyle(color: scheme.error)),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: scheme.onErrorContainer),
+                ),
+              ),
             ],
           ],
         ),
@@ -1236,6 +1504,33 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
       setState(() => _error = 'Bitte einen Zieldateipfad angeben.');
       return;
     }
+    if (pw.runes.length < 14) {
+      final bool? proceed = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: const Text('Kurzes Backup-Passwort verwenden?'),
+          content: const SizedBox(
+            width: 420,
+            child: Text(
+              'Die Backup-Datei enthält deinen dauerhaften Identitätsschlüssel. Ein kurzes Passwort erleichtert Offline-Rateversuche, falls die Datei in fremde Hände gerät.\n\nEmpfohlen sind mindestens 14–16 Zeichen oder eine mehrteilige Passphrase.',
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Passwort verbessern'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Trotzdem exportieren'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) {
+        return;
+      }
+    }
     setState(() {
       _saving = true;
       _error = null;
@@ -1289,10 +1584,15 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                 controller: _passCtrl,
                 enabled: !_saving,
                 obscureText: true,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
-                  labelText: 'Backup-Passwort (mind. 12 Zeichen empfohlen)',
+                  labelText: 'Backup-Passwort (mind. 14 Zeichen empfohlen)',
                   border: OutlineInputBorder(),
                 ),
+              ),
+              PasswordStrengthBar(
+                password: _passCtrl.text,
+                recommendedMin: 14,
               ),
               const SizedBox(height: 12),
               TextField(
@@ -1305,18 +1605,56 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                 ),
               ),
               const SizedBox(height: 8),
-              CheckboxListTile(
-                value: _includeArchive,
+              SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: const Text('Chatverlauf als reines Archiv einschließen'),
+                title: const Text('Nachrichten-Textarchiv einschließen'),
+                subtitle: const Text(
+                  'Ohne aktive Ratchet-Schlüssel – nach Wiederherstellung erfolgt stiller Re-Sync.',
+                ),
+                value: _includeArchive,
                 onChanged: _saving
                     ? null
-                    : (bool? v) => setState(() => _includeArchive = v ?? true),
+                    : (bool v) => setState(() => _includeArchive = v),
               ),
+              if (_saving) ...<Widget>[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Verschlüssele & speichere Backup-Datei…',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (_error != null) ...<Widget>[
                 const SizedBox(height: 8),
-                Text(_error!, style: TextStyle(color: scheme.error)),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
               ],
             ],
           ),
@@ -1402,6 +1740,34 @@ class _BackupRestoreDialogState extends State<_BackupRestoreDialog> {
       return;
     }
 
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('Backup-Wiederherstellung bestätigen'),
+        content: const SizedBox(
+          width: 430,
+          child: Text(
+            'Diese Wiederherstellung ersetzt ein verlorenes oder abgelöstes Einzelgerät:\n\n'
+            '• Ein eventuell noch vorhandenes Altgerät mit demselben Profil darf danach nicht parallel verbunden sein.\n'
+            '• Für alle gespeicherten Kontakte werden automatisch frische Sitzungsschlüssel ausgehandelt, ohne bestehende Verifikationen zu verlieren.',
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Jetzt wiederherstellen'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
@@ -1480,11 +1846,13 @@ class _BackupRestoreDialogState extends State<_BackupRestoreDialog> {
                 controller: _masterPassCtrl,
                 enabled: !_loading,
                 obscureText: true,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
                   labelText: 'Neues lokales Master-Passwort',
                   border: OutlineInputBorder(),
                 ),
               ),
+              PasswordStrengthBar(password: _masterPassCtrl.text),
               const SizedBox(height: 12),
               TextField(
                 controller: _masterConfirmCtrl,
@@ -1505,9 +1873,45 @@ class _BackupRestoreDialogState extends State<_BackupRestoreDialog> {
                     ? null
                     : (bool? v) => setState(() => _autoConnect = v ?? true),
               ),
+              if (_loading) ...<Widget>[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Entschlüssele Backup & erneuere Sitzungsschlüssel…',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (_error != null) ...<Widget>[
                 const SizedBox(height: 8),
-                Text(_error!, style: TextStyle(color: scheme.error)),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
               ],
             ],
           ),

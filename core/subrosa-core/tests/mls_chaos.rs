@@ -561,3 +561,180 @@ fn chaos_engine_three_party_reorder_drop_duplicate_and_corrupt_frames() -> Resul
     }
     Ok(())
 }
+
+fn deliver_targeted_only(
+    sender: &SubrosaEngine,
+    recipient: &SubrosaEngine,
+    envelope_filter: Option<&str>,
+) -> Result<usize> {
+    let due = sender.storage().list_due_outbound(i64::MAX)?;
+    let mut count = 0usize;
+    for item in &due {
+        if let Some(kind) = envelope_filter
+            && item.envelope_kind != kind
+        {
+            continue;
+        }
+        let delivered = if item.target_device_id.starts_with("invite-hop:") {
+            recipient.process_incoming_invite_frame(&item.padded_payload)?
+        } else if item.target_device_id == recipient.local_device_id() {
+            let _ = recipient.process_incoming_wire_frame(&item.padded_payload)?;
+            true
+        } else {
+            false
+        };
+        if delivered {
+            let now = unix_now();
+            sender
+                .storage()
+                .update_outbound_state(&item.queue_id, "acked", 1, now, None, now)?;
+            if let Some(ref msg_id) = item.related_message_id {
+                sender.storage().mark_message_delivered(msg_id, now)?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> Result<()> {
+    for seed in 1_u64..=4 {
+        let mut rng = DeterministicRng::new(seed.wrapping_mul(101));
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_c = tempdir()?;
+        let dir_d = tempdir()?;
+        let (mut alice, _ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (mut carol, ep_c) = init_test_engine(dir_c.path(), "Carol", 'c')?;
+        let (mut dave, ep_d) = init_test_engine(dir_d.path(), "Dave", 'd')?;
+
+        let inv_b = bob.create_one_time_invite(&ep_b, 3600)?;
+        let inv_c = carol.create_one_time_invite(&ep_c, 3600)?;
+        let (conv_id, _) = alice.create_group_from_invites("AsyncOps", &[inv_b, inv_c])?;
+        assert_eq!(deliver_all_due(&alice, &[&bob, &carol])?, 2);
+
+        // 1. Long offline queue: Bob goes completely offline while Alice & Carol exchange 20 messages.
+        let mut offline_bodies = Vec::new();
+        for idx in 0_usize..10 {
+            let m_a = format!("offline-a-{seed}-{idx}");
+            let m_c = format!("offline-c-{seed}-{idx}");
+            let _ = alice.queue_text_message(&conv_id, &m_a)?;
+            let _ = carol.queue_text_message(&conv_id, &m_c)?;
+            offline_bodies.push(m_a);
+            offline_bodies.push(m_c);
+            // Alice <-> Carol deliver immediately; copies for offline Bob stay pending!
+            assert_eq!(deliver_targeted_only(&alice, &carol, None)?, 1);
+            assert_eq!(deliver_targeted_only(&carol, &alice, None)?, 1);
+        }
+        assert_eq!(alice.storage().count_pending_outbound()?, 10);
+        assert_eq!(carol.storage().count_pending_outbound()?, 10);
+
+        // 2. Concurrent unsent drafts on Carol right before membership changes!
+        let draft_keep = carol.queue_text_message(&conv_id, "Carol-Draft-Freigeben")?;
+        let draft_drop = carol.queue_text_message(&conv_id, "Carol-Draft-Verwerfen")?;
+
+        // 3. Alice adds Dave (epoch 1 -> 2), delivering InviteAccept to Dave FIRST while
+        //    Alice's Commit to Bob & Carol is delayed on slow circuits!
+        let inv_d = dave.create_one_time_invite(&ep_d, 3600)?;
+        let _ = alice.add_member_to_group_by_invite(&conv_id, &inv_d)?;
+        assert_eq!(deliver_targeted_only(&alice, &dave, Some("invite_accept"))?, 1);
+
+        // Dave (already at epoch 2!) immediately bursts 3 messages that overtake Alice's Commit
+        // and arrive at Carol & Bob while Carol & Bob are STILL at epoch 1!
+        for burst_idx in 0_usize..3 {
+            let _ = dave.queue_text_message(&conv_id, &format!("dave-early-{seed}-{burst_idx}"))?;
+        }
+        let dave_due = dave.storage().list_due_outbound(i64::MAX)?;
+        assert_eq!(dave_due.len(), 9); // 3 messages x 3 peers
+        for item in &dave_due {
+            if item.target_device_id == carol.local_device_id() {
+                // Overtaking epoch-2 frame MUST return Err (`RemoteAhead`) without poisoning state!
+                assert!(carol.process_incoming_wire_frame(&item.padded_payload).is_err());
+                let c_conv = carol
+                    .storage()
+                    .get_conversation(&conv_id)?
+                    .ok_or_else(|| SubrosaError::Storage("missing carol conv".into()))?;
+                assert_ne!(c_conv.state, "fork_detected");
+            }
+        }
+
+        // 4. Delayed Commit from Alice now lands on Carol and Bob (advancing both to epoch 2).
+        assert_eq!(deliver_targeted_only(&alice, &carol, Some("commit"))?, 1);
+        assert_eq!(deliver_targeted_only(&alice, &bob, Some("commit"))?, 1);
+
+        // Carol's 2 completely unsent `queued` drafts MUST now be paused (`paused_membership_changed`)
+        // while Carol's 10 partially-delivered messages (`delivery_status == 'delivered'`) remain intact!
+        let c_keep = carol
+            .storage()
+            .get_message(&draft_keep)?
+            .ok_or_else(|| SubrosaError::Storage("missing keep draft".into()))?;
+        let c_drop = carol
+            .storage()
+            .get_message(&draft_drop)?
+            .ok_or_else(|| SubrosaError::Storage("missing drop draft".into()))?;
+        assert_eq!(c_keep.delivery_status, "paused_membership_changed");
+        assert_eq!(c_drop.delivery_status, "paused_membership_changed");
+        assert_eq!(carol.storage().count_pending_outbound()?, 10);
+
+        // 5. Bob comes back online AFTER advancing to epoch 2, and receives all 20 prior-epoch
+        //    offline-queued messages in shuffled order (`MLS_MAX_PAST_EPOCHS` decrypts epoch 1 cleanly!).
+        let mut bob_backlog: Vec<(usize, OutboundQueueItem)> = Vec::new();
+        for item in alice.storage().list_due_outbound(i64::MAX)? {
+            if item.target_device_id == bob.local_device_id() {
+                bob_backlog.push((0, item));
+            }
+        }
+        for item in carol.storage().list_due_outbound(i64::MAX)? {
+            if item.target_device_id == bob.local_device_id() {
+                bob_backlog.push((2, item));
+            }
+        }
+        assert_eq!(bob_backlog.len(), 20);
+        rng.shuffle(&mut bob_backlog);
+        for (s_idx, item) in bob_backlog {
+            let _ = bob.process_incoming_wire_frame(&item.padded_payload)?;
+            let now = unix_now();
+            let s_eng = if s_idx == 0 { &alice } else { &carol };
+            s_eng
+                .storage()
+                .update_outbound_state(&item.queue_id, "acked", 1, now, None, now)?;
+        }
+
+        // 6. Dave's retried epoch-2 burst now succeeds across all 3 peers!
+        assert_eq!(deliver_all_due(&dave, &[&alice, &bob, &carol])?, 9);
+
+        // 7. Carol approves `draft_keep` (re-encrypted under epoch 2 -> reaches Dave too!)
+        //    and discards `draft_drop`.
+        carol.resolve_paused_message(&draft_keep, true)?;
+        carol.resolve_paused_message(&draft_drop, false)?;
+        assert!(carol.storage().get_message(&draft_drop)?.is_none());
+        assert_eq!(deliver_all_due(&carol, &[&alice, &bob, &dave])?, 3);
+
+        let bob_texts: BTreeSet<String> = bob
+            .storage()
+            .list_messages(&conv_id)?
+            .into_iter()
+            .map(|m| m.body_text)
+            .collect();
+        for expected in &offline_bodies {
+            assert!(bob_texts.contains(expected));
+        }
+        assert!(bob_texts.contains("Carol-Draft-Freigeben"));
+        assert!(!bob_texts.contains("Carol-Draft-Verwerfen"));
+
+        let dave_texts: BTreeSet<String> = dave
+            .storage()
+            .list_messages(&conv_id)?
+            .into_iter()
+            .map(|m| m.body_text)
+            .collect();
+        // Dave joined at epoch 2: receives the approved re-encrypted draft, NOT pre-join epoch-1 texts!
+        assert!(dave_texts.contains("Carol-Draft-Freigeben"));
+        assert!(!dave_texts.contains("Carol-Draft-Verwerfen"));
+        assert!(!dave_texts.contains(&offline_bodies[0]));
+    }
+    Ok(())
+}

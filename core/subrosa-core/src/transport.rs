@@ -57,6 +57,7 @@ pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
 
 const CONNECT_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const ACK_BYTE: u8 = 0x01;
+const BUNDLE_REPLY_BYTE: u8 = 0x02;
 
 /// Validated v3 `.onion` endpoint handle (redacted in `Debug`).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -718,6 +719,20 @@ fn map_blockage_hint(kind: &BlockageKind) -> Option<String> {
 /// silently dropped on the transport layer with zero ACK or error byte.
 pub type InviteFrameVerdict = (Vec<u8>, oneshot::Sender<bool>);
 
+/// Action taken by the dedicated invite Onion Service listener after inspecting an inbound frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteStreamReply {
+    /// Silently close the stream with zero bytes written (anti-spam / expired / consumed invite).
+    SilentDrop,
+    /// Write single `ACK_BYTE` (`0x01`) confirming single-use `InviteAccept` consumption.
+    Ack,
+    /// Write `BUNDLE_REPLY_BYTE` (`0x02`) + 4-KB-aligned ephemeral PQ-encrypted `KeyPackage` bundle.
+    Payload(Vec<u8>),
+}
+
+/// Incoming invite stream frame paired with a rich reply channel supporting bundle fetch & ACK.
+pub type InviteStreamExchange = (Vec<u8>, oneshot::Sender<InviteStreamReply>);
+
 struct ActiveInviteService {
     onion_service: Arc<RunningOnionService>,
     endpoint: EndpointHandle,
@@ -1050,7 +1065,40 @@ impl SubrosaTransport {
         if let Some(ref existing) = *guard {
             return Ok(existing.endpoint.clone());
         }
-        let active = self.launch_invite_listener(generation, incoming_invite_tx)?;
+        let (ex_tx, mut ex_rx) = mpsc::channel::<InviteStreamExchange>(32);
+        tokio::spawn(async move {
+            while let Some((frame, reply_tx)) = ex_rx.recv().await {
+                let (b_tx, b_rx) = oneshot::channel();
+                if incoming_invite_tx.send((frame, b_tx)).await.is_ok()
+                    && b_rx.await.unwrap_or(false)
+                {
+                    let _ = reply_tx.send(InviteStreamReply::Ack);
+                } else {
+                    let _ = reply_tx.send(InviteStreamReply::SilentDrop);
+                }
+            }
+        });
+        let active = self.launch_invite_exchange_listener(generation, ex_tx)?;
+        let ep = active.endpoint.clone();
+        *guard = Some(active);
+        Ok(ep)
+    }
+
+    /// Starts (if not already running) the dedicated rotatable invite Onion Service using the full
+    /// [`InviteStreamExchange`] protocol (`InviteFetchRequest` bundle replies + `InviteAccept` ACKs).
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Transport`] if launching the invite Onion Service fails.
+    pub async fn ensure_invite_exchange_endpoint(
+        &self,
+        generation: u64,
+        incoming_invite_tx: mpsc::Sender<InviteStreamExchange>,
+    ) -> Result<EndpointHandle> {
+        let mut guard = self.invite_service.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(existing.endpoint.clone());
+        }
+        let active = self.launch_invite_exchange_listener(generation, incoming_invite_tx)?;
         let ep = active.endpoint.clone();
         *guard = Some(active);
         Ok(ep)
@@ -1071,16 +1119,29 @@ impl SubrosaTransport {
             old.status_watcher_task.abort();
             drop(old.onion_service);
         }
-        let active = self.launch_invite_listener(next_generation, incoming_invite_tx)?;
+        let (ex_tx, mut ex_rx) = mpsc::channel::<InviteStreamExchange>(32);
+        tokio::spawn(async move {
+            while let Some((frame, reply_tx)) = ex_rx.recv().await {
+                let (b_tx, b_rx) = oneshot::channel();
+                if incoming_invite_tx.send((frame, b_tx)).await.is_ok()
+                    && b_rx.await.unwrap_or(false)
+                {
+                    let _ = reply_tx.send(InviteStreamReply::Ack);
+                } else {
+                    let _ = reply_tx.send(InviteStreamReply::SilentDrop);
+                }
+            }
+        });
+        let active = self.launch_invite_exchange_listener(next_generation, ex_tx)?;
         let ep = active.endpoint.clone();
         *guard = Some(active);
         Ok(ep)
     }
 
-    fn launch_invite_listener(
+    fn launch_invite_exchange_listener(
         &self,
         generation: u64,
-        incoming_invite_tx: mpsc::Sender<InviteFrameVerdict>,
+        incoming_invite_tx: mpsc::Sender<InviteStreamExchange>,
     ) -> Result<ActiveInviteService> {
         let nick_str = format!("subrosa-invite-{generation}");
         let nickname = nick_str
@@ -1104,11 +1165,10 @@ impl SubrosaTransport {
 
         let status_watcher_task =
             spawn_invite_status_watcher(Arc::clone(&svc), Arc::clone(&self.telemetry));
-        let listener_task = spawn_inbound_listener(
+        let listener_task = spawn_invite_exchange_listener(
             Box::pin(handle_rend_requests(rend_reqs)),
             incoming_invite_tx,
             Arc::clone(&self.telemetry),
-            true,
         );
 
         Ok(ActiveInviteService {
@@ -1203,6 +1263,76 @@ impl SubrosaTransport {
             .record_tx(padded_frame.len(), rtt_ms);
 
         Ok(())
+    }
+
+    /// Sends a 4-KB-aligned `InviteFetchRequest` over Tor to an invite `.onion` endpoint and reads
+    /// back the 4-KB-aligned ephemeral PQ-encrypted `OneTimeInviteToken` bundle.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if alignment fails, the peer is unreachable, or the invite was
+    /// silently dropped (expired or already consumed).
+    pub async fn exchange_invite_frame(
+        &self,
+        target: &EndpointHandle,
+        padded_request: &[u8],
+    ) -> Result<Vec<u8>> {
+        if padded_request.is_empty()
+            || padded_request.len() > MAX_WIRE_FRAME_BYTES
+            || !padded_request.len().is_multiple_of(FRAME_BLOCK_SIZE)
+        {
+            return Err(SubrosaError::Padding(
+                "invite request frame must be non-empty 4096-byte aligned",
+            ));
+        }
+        let len_u32 = u32::try_from(padded_request.len())
+            .map_err(|_| SubrosaError::Padding("invite request length overflow"))?;
+        let started = Instant::now();
+
+        let mut stream = tokio::time::timeout(
+            CONNECT_AND_WRITE_TIMEOUT,
+            self.client.connect((target.as_str(), SUBROSA_VIRTUAL_PORT)),
+        )
+        .await
+        .map_err(|_| SubrosaError::Transport("onion stream connect timed out".into()))?
+        .map_err(|e| SubrosaError::Transport(format!("onion stream connect failed: {e}")))?;
+
+        stream
+            .write_all(&len_u32.to_be_bytes())
+            .await
+            .map_err(|e| SubrosaError::Transport(format!("invite request write failed: {e}")))?;
+        stream
+            .write_all(padded_request)
+            .await
+            .map_err(|e| SubrosaError::Transport(format!("invite request write failed: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| SubrosaError::Transport(format!("invite request flush failed: {e}")))?;
+
+        let mut tag = [0u8; 1];
+        match tokio::time::timeout(CONNECT_AND_WRITE_TIMEOUT, stream.read_exact(&mut tag)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Err(SubrosaError::Serialization("invite_expired_or_consumed")),
+            Err(_) => {
+                return Err(SubrosaError::Transport(
+                    "invite bundle exchange timed out".into(),
+                ));
+            }
+        }
+        if tag[0] != BUNDLE_REPLY_BYTE {
+            return Err(SubrosaError::Serialization("invite_expired_or_consumed"));
+        }
+        let response = read_padded_frame(&mut stream)
+            .await
+            .ok_or_else(|| SubrosaError::Transport("invite bundle reply truncated".into()))?;
+
+        let rtt_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        {
+            let mut tel = self.telemetry.write().await;
+            tel.record_tx(padded_request.len(), rtt_ms);
+            tel.record_rx(response.len(), true);
+        }
+        Ok(response)
     }
 }
 
@@ -1379,6 +1509,68 @@ where
                     let _ = stream.write_all(&[ACK_BYTE]).await;
                     let _ = stream.flush().await;
                     tel.write().await.record_rx(frame_len, is_invite);
+                }
+            });
+        }
+    })
+}
+
+fn spawn_invite_exchange_listener<S>(
+    mut stream_reqs: S,
+    incoming_tx: mpsc::Sender<InviteStreamExchange>,
+    telemetry: SharedTelemetry,
+) -> JoinHandle<()>
+where
+    S: futures::Stream<Item = tor_hsservice::StreamRequest> + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(stream_req) = stream_reqs.next().await {
+            let tx = incoming_tx.clone();
+            let tel = Arc::clone(&telemetry);
+            tokio::spawn(async move {
+                let Ok(mut stream) = stream_req.accept(Connected::new_empty()).await else {
+                    return;
+                };
+                let Some(frame) = read_padded_frame(&mut stream).await else {
+                    return;
+                };
+                let frame_len = frame.len();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx.send((frame, reply_tx)).await.is_err() {
+                    return;
+                }
+                let Ok(Ok(verdict)) =
+                    tokio::time::timeout(Duration::from_secs(15), reply_rx).await
+                else {
+                    return;
+                };
+                match verdict {
+                    InviteStreamReply::SilentDrop => {}
+                    InviteStreamReply::Ack => {
+                        let _ = stream.write_all(&[ACK_BYTE]).await;
+                        let _ = stream.flush().await;
+                        tel.write().await.record_rx(frame_len, true);
+                    }
+                    InviteStreamReply::Payload(resp) => {
+                        if resp.is_empty()
+                            || resp.len() > MAX_WIRE_FRAME_BYTES
+                            || !resp.len().is_multiple_of(FRAME_BLOCK_SIZE)
+                        {
+                            return;
+                        }
+                        let Ok(len_u32) = u32::try_from(resp.len()) else {
+                            return;
+                        };
+                        if stream.write_all(&[BUNDLE_REPLY_BYTE]).await.is_ok()
+                            && stream.write_all(&len_u32.to_be_bytes()).await.is_ok()
+                            && stream.write_all(&resp).await.is_ok()
+                        {
+                            let _ = stream.flush().await;
+                            let mut guard = tel.write().await;
+                            guard.record_rx(frame_len, true);
+                            guard.record_tx(resp.len(), 0);
+                        }
+                    }
                 }
             });
         }

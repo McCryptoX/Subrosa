@@ -24,8 +24,11 @@ use crate::{
 };
 
 const INVITE_PREFIX: &str = "subrosa://invite/";
+/// Prefix for compact (< 250-byte, QR-sized) v2 rendezvous invite tokens.
+pub const COMPACT_INVITE_PREFIX: &str = "subrosa://inv2/";
 const DEVICE_CERT_VERSION: u16 = 2;
 const INVITE_VERSION: u16 = 1;
+const COMPACT_INVITE_VERSION: u16 = 2;
 const ED25519_PK_LEN: usize = 32;
 const MLDSA87_VK_LEN: usize = 2592;
 const MLDSA87_SIG_LEN: usize = 4627;
@@ -35,6 +38,7 @@ const ROOT_ED25519_INFO: &[u8] = b"subrosa-root-ed25519-cnsa2-v2";
 const ROOT_MLDSA87_INFO: &[u8] = b"subrosa-root-mldsa87-cnsa2-v2";
 const CERT_DOMAIN: &[u8] = b"subrosa-device-cert-cnsa2-v2\0";
 const INVITE_SECRET_HASH_DOMAIN: &[u8] = b"subrosa-invite-secret-cnsa2-v2\0";
+const ROOT_PK_PIN_DOMAIN: &[u8] = b"subrosa-root-pin-cnsa2-v2\0";
 const EMOJI_DOMAIN: &[u8] = b"subrosa-safety-emoji-cnsa2-v2\0";
 
 const SAFETY_EMOJIS: [&str; 64] = [
@@ -432,6 +436,167 @@ pub fn hash_invite_secret(secret_bytes: &[u8]) -> [u8; 64] {
     hasher.finalize().into()
 }
 
+/// Computes a 256-bit domain-separated SHA-512/256 pin of a hybrid `Root-Identity-Public-Key`
+/// embedded in [`CompactInviteToken`] to defeat MITM during `KeyPackage` retrieval.
+#[must_use]
+pub fn hash_root_pubkey_pin(root_pubkey: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha512::new();
+    hasher.update(ROOT_PK_PIN_DOMAIN);
+    hasher.update(root_pubkey);
+    let digest: [u8; 64] = hasher.finalize().into();
+    let mut pin = [0u8; 32];
+    pin.copy_from_slice(&digest[..32]);
+    pin
+}
+
+/// Compact (< 250-byte, QR-compatible) v2 single-use invitation (`subrosa://inv2/...`).
+///
+/// Carries only the rotatable invite `.onion`, 256-bit `invite_secret`, 256-bit `RootIdentityKey`
+/// pin, and expiration timestamp; the bulky PQ `KeyPackage` + dual-signed `DeviceCert` are fetched
+/// over the invite Onion Service inside an ephemeral `ML-KEM-1024 + X25519` envelope.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CompactInviteToken {
+    /// Format version (`2`).
+    pub v: u16,
+    /// Dedicated rotatable invite v3 `.onion` endpoint.
+    pub ep: String,
+    /// Random 256-bit single-use secret (base64url).
+    pub s: String,
+    /// 256-bit SHA-512/256 pin of inviter's hybrid `Root-Identity-Public-Key` (base64url).
+    pub rk: String,
+    /// Expiration UNIX timestamp (seconds).
+    pub exp: i64,
+}
+
+impl fmt::Debug for CompactInviteToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactInviteToken")
+            .field("v", &self.v)
+            .field("ep", &"[REDACTED]")
+            .field("s", &"[REDACTED]")
+            .field("exp", &self.exp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Fixed binary payload size for [`CompactInviteToken`] (`2 + 8 + 32 + 32 + 56 = 130` bytes,
+/// yielding an exact 189-character `subrosa://inv2/<base64url>` QR-ready string).
+const COMPACT_INVITE_WIRE_LEN: usize = 130;
+
+impl CompactInviteToken {
+    /// Encodes this compact token as a 189-character `subrosa://inv2/<base64url>` binary token.
+    ///
+    /// Wire layout (`130` bytes):
+    /// `version (u16 BE) || expires_at (i64 BE) || secret (32 B) || root_pin (32 B) || onion_stem (56 B)`
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if version, `.onion` stem, or 32-byte fields are invalid.
+    pub fn encode_token(&self) -> Result<String> {
+        if self.v != COMPACT_INVITE_VERSION {
+            return Err(SubrosaError::Serialization("unsupported compact invite version"));
+        }
+        let ep = EndpointHandle::parse(&self.ep)?;
+        let stem = ep
+            .as_str()
+            .strip_suffix(".onion")
+            .ok_or(SubrosaError::InvalidEndpoint)?;
+        if stem.len() != 56 {
+            return Err(SubrosaError::InvalidEndpoint);
+        }
+        let secret = URL_SAFE_NO_PAD
+            .decode(&self.s)
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite secret"))?;
+        let pin = URL_SAFE_NO_PAD
+            .decode(&self.rk)
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite root pin"))?;
+        if secret.len() != 32 || pin.len() != 32 {
+            return Err(SubrosaError::Serialization("invalid compact invite field length"));
+        }
+        let mut buf = Vec::with_capacity(COMPACT_INVITE_WIRE_LEN);
+        buf.extend_from_slice(&self.v.to_be_bytes());
+        buf.extend_from_slice(&self.exp.to_be_bytes());
+        buf.extend_from_slice(&secret);
+        buf.extend_from_slice(&pin);
+        buf.extend_from_slice(stem.as_bytes());
+        Ok(format!("{COMPACT_INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(buf)))
+    }
+
+    /// Parses and validates a `subrosa://inv2/...` compact binary token.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if prefix, length, version, `.onion`, or 32-byte fields are invalid.
+    pub fn decode_token(token: &str) -> Result<Self> {
+        let trimmed = token.trim();
+        let encoded = trimmed
+            .strip_prefix(COMPACT_INVITE_PREFIX)
+            .ok_or(SubrosaError::Serialization("missing compact invite prefix"))?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite base64"))?;
+        if raw.len() != COMPACT_INVITE_WIRE_LEN {
+            return Err(SubrosaError::Serialization("invalid compact invite length"));
+        }
+        let v = u16::from_be_bytes([raw[0], raw[1]]);
+        if v != COMPACT_INVITE_VERSION {
+            return Err(SubrosaError::Serialization("unsupported compact invite version"));
+        }
+        let exp_bytes: [u8; 8] = raw[2..10]
+            .try_into()
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite expiry"))?;
+        let exp = i64::from_be_bytes(exp_bytes);
+        let secret = &raw[10..42];
+        let pin = &raw[42..74];
+        let stem = std::str::from_utf8(&raw[74..130])
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite endpoint"))?;
+        let ep = EndpointHandle::parse(&format!("{stem}.onion"))?;
+        Ok(Self {
+            v,
+            ep: ep.as_str().to_owned(),
+            s: URL_SAFE_NO_PAD.encode(secret),
+            rk: URL_SAFE_NO_PAD.encode(pin),
+            exp,
+        })
+    }
+
+    /// Verifies in constant time that `root_pubkey` matches the out-of-band `rk` pin.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Serialization`] (`"invite_pin_mismatch"`) on mismatch.
+    pub fn verify_root_pubkey_pin(&self, root_pubkey: &[u8]) -> Result<()> {
+        let expected = URL_SAFE_NO_PAD
+            .decode(&self.rk)
+            .map_err(|_| SubrosaError::Serialization("invalid compact invite root pin"))?;
+        let actual = hash_root_pubkey_pin(root_pubkey);
+        if expected.len() != actual.len() || !bool::from(expected.as_slice().ct_eq(&actual)) {
+            return Err(SubrosaError::Serialization("invite_pin_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// Bucket-padded request sent over the rotatable invite Onion Service to retrieve the inviter's
+/// full PQ `KeyPackage` and dual-signed `DeviceCert` inside an ephemeral PQ envelope.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InviteFetchRequest {
+    /// Request schema version (`2`).
+    pub version: u16,
+    /// 256-bit `invite_secret` proving possession of the unconsumed invite token (base64url).
+    pub invite_secret_b64: String,
+    /// Ephemeral one-shot `ML-KEM-1024` encapsulation key for encrypting the response (base64url).
+    pub reply_mlkem1024_ek_b64: String,
+    /// Ephemeral one-shot `X25519` public key for encrypting the response (base64url).
+    pub reply_x25519_pk_b64: String,
+}
+
+impl fmt::Debug for InviteFetchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteFetchRequest")
+            .field("version", &self.version)
+            .field("invite_secret_b64", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Derives a symmetric 4-emoji verification sequence from two pinned `Root-Identity-Public-Keys`.
 #[must_use]
 pub fn compute_verification_emojis(root_pk_a: &[u8], root_pk_b: &[u8]) -> String {
@@ -550,6 +715,34 @@ mod tests {
         let e_ba = compute_verification_emojis(&r2.verifying_key_bytes(), &r1.verifying_key_bytes());
         assert_eq!(e_ab, e_ba);
         assert_eq!(e_ab.split_whitespace().count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_invite_token_fits_qr_budget_and_pins_root_key() -> Result<()> {
+        let (_s1, r1) = RootIdentityKey::generate()?;
+        let (_s2, r2) = RootIdentityKey::generate()?;
+        let invite_ep =
+            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac.onion")?;
+        let pin = hash_root_pubkey_pin(&r1.verifying_key_bytes());
+        let compact = CompactInviteToken {
+            v: 2,
+            ep: invite_ep.as_str().to_owned(),
+            s: URL_SAFE_NO_PAD.encode([0x7Au8; 32]),
+            rk: URL_SAFE_NO_PAD.encode(pin),
+            exp: 1_900_000_000,
+        };
+        let encoded = compact.encode_token()?;
+        assert!(encoded.starts_with(COMPACT_INVITE_PREFIX));
+        assert!(
+            encoded.len() < 260,
+            "compact invite exceeded single-QR budget: len={}",
+            encoded.len()
+        );
+        let decoded = CompactInviteToken::decode_token(&encoded)?;
+        decoded.verify_root_pubkey_pin(&r1.verifying_key_bytes())?;
+        assert!(decoded.verify_root_pubkey_pin(&r2.verifying_key_bytes()).is_err());
+        assert!(format!("{decoded:?}").contains("[REDACTED]"));
         Ok(())
     }
 }

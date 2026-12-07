@@ -26,6 +26,14 @@ use crate::error::{Result, SubrosaError};
 /// Fixed transport block size in bytes (4 KB) to resist packet-size traffic analysis.
 pub const FRAME_BLOCK_SIZE: usize = 4096;
 
+/// Coarse bucket granularity in 4-KB blocks (`4 * 4096 = 16,384 B`) so short texts,
+/// medium texts, read receipts, MLS commits, and 1:1 welcomes share one baseline bucket.
+pub const ENVELOPE_BUCKET_BLOCKS: usize = 4;
+
+/// Maximum random extra 4-KB blocks (`0..=2`) appended per sealed frame so wire sizes
+/// smear across `[16 KB, 20 KB, 24 KB]` (or `[32 KB, 36 KB, 40 KB]` for large group welcomes).
+pub const MAX_ENVELOPE_JITTER_BLOCKS: usize = 2;
+
 /// Outer PQ-hybrid wire envelope version (`2` = CNSA 2.0+ AES-256-GCM + HKDF-SHA512).
 pub const ENVELOPE_VERSION: u8 = 2;
 
@@ -68,6 +76,67 @@ pub fn pad_to_block_size(payload: &[u8]) -> Result<Vec<u8>> {
         .checked_add(payload.len())
         .ok_or(SubrosaError::Padding("length overflow"))?;
     let block_count = min_len.div_ceil(FRAME_BLOCK_SIZE).max(1);
+    let total_len = block_count
+        .checked_mul(FRAME_BLOCK_SIZE)
+        .ok_or(SubrosaError::Padding("block size overflow"))?;
+
+    let mut out = vec![0u8; total_len];
+    out[..4].copy_from_slice(&payload_len_u32.to_be_bytes());
+    out[4..4 + payload.len()].copy_from_slice(payload);
+    if 4 + payload.len() < total_len {
+        rand::rng().fill_bytes(&mut out[4 + payload.len()..]);
+    }
+    Ok(out)
+}
+
+fn unbiased_jitter_blocks() -> usize {
+    let modulus = (MAX_ENVELOPE_JITTER_BLOCKS + 1) as u64;
+    let limit = u64::MAX - (u64::MAX % modulus);
+    let mut buf = [0u8; 8];
+    loop {
+        rand::rng().fill_bytes(&mut buf);
+        let sample = u64::from_le_bytes(buf);
+        if sample < limit {
+            return usize::try_from(sample % modulus).unwrap_or(0);
+        }
+    }
+}
+
+/// Computes the coarse bucketed + jittered 4-KB block count for `min_total` raw bytes.
+///
+/// Rounds `min_total` up to a multiple of [`ENVELOPE_BUCKET_BLOCKS`] (`16 KB` steps, minimum
+/// `4` blocks) and adds `jitter_blocks` (`0..=MAX_ENVELOPE_JITTER_BLOCKS`).
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] on arithmetic overflow.
+pub fn compute_bucketed_block_count(min_total: usize, jitter_blocks: usize) -> Result<usize> {
+    let raw_blocks = min_total
+        .div_ceil(FRAME_BLOCK_SIZE)
+        .max(ENVELOPE_BUCKET_BLOCKS);
+    let bucket_count = raw_blocks.div_ceil(ENVELOPE_BUCKET_BLOCKS);
+    let base_blocks = bucket_count
+        .checked_mul(ENVELOPE_BUCKET_BLOCKS)
+        .ok_or(SubrosaError::Padding("bucket block count overflow"))?;
+    base_blocks
+        .checked_add(jitter_blocks.min(MAX_ENVELOPE_JITTER_BLOCKS))
+        .ok_or(SubrosaError::Padding("jitter block count overflow"))
+}
+
+/// Pads `payload` into a coarse 16-KB-bucketed + random-jittered (`+0..=2` x 4-KB) frame
+/// compatible with [`unpad_from_block_size`].
+///
+/// Used for pre-handshake frames (such as `InviteFetchRequest`) so their wire size matches
+/// normal encrypted chat/handshake envelopes.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] if `payload` exceeds `u32::MAX` or overflows sizing.
+pub fn pad_to_randomized_bucket(payload: &[u8]) -> Result<Vec<u8>> {
+    let payload_len_u32 =
+        u32::try_from(payload.len()).map_err(|_| SubrosaError::Padding("payload too large"))?;
+    let min_len = 4usize
+        .checked_add(payload.len())
+        .ok_or(SubrosaError::Padding("length overflow"))?;
+    let block_count = compute_bucketed_block_count(min_len, unbiased_jitter_blocks())?;
     let total_len = block_count
         .checked_mul(FRAME_BLOCK_SIZE)
         .ok_or(SubrosaError::Padding("block size overflow"))?;
@@ -287,9 +356,11 @@ fn derive_envelope_aead_key(
     Ok(key)
 }
 
-/// Seals `plaintext` into a fixed-4-KB-aligned ML-KEM-1024 + X25519 + AES-256-GCM frame.
+/// Seals `plaintext` into a coarse-bucketed + randomized-jitter ML-KEM-1024 + X25519 + AES-256-GCM frame.
 ///
-/// The returned wire frame is guaranteed to have length `k * 4096` (`k >= 1`).
+/// Payloads up to ~14.7 KB (covering read receipts, short/long text messages, MLS commits,
+/// and 1:1 welcomes despite 4.6 KB ML-DSA-87 signatures) all map into the same randomized
+/// `{16 KB, 20 KB, 24 KB}` bucket so block count does not fingerprint message classes.
 ///
 /// # Errors
 /// Returns [`SubrosaError::Crypto`] or [`SubrosaError::Padding`] if encapsulation or sizing fails.
@@ -304,7 +375,7 @@ pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> R
         .checked_add(4)
         .and_then(|v| v.checked_add(plaintext.len()))
         .ok_or(SubrosaError::Padding("frame size overflow"))?;
-    let block_count = min_total.div_ceil(FRAME_BLOCK_SIZE).max(1);
+    let block_count = compute_bucketed_block_count(min_total, unbiased_jitter_blocks())?;
     let total_wire_len = block_count
         .checked_mul(FRAME_BLOCK_SIZE)
         .ok_or(SubrosaError::Padding("block size overflow"))?;
@@ -600,6 +671,36 @@ mod tests {
             open_pq_envelope(&alice, &valid_wire),
             Err(SubrosaError::Crypto(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_randomized_envelope_hides_frame_classes() -> Result<()> {
+        let alice = PqTransportKeypair::from_device_seed(&[0x55u8; 32])?;
+        let mut observed_sizes = std::collections::BTreeSet::new();
+
+        // Tiny receipt (~80 B), short text + ML-DSA-87 (~5.5 KB), and 1:1 welcome (~12 KB)
+        // must all map exclusively into {16 KB, 20 KB, 24 KB}.
+        for payload_len in [80usize, 5_600, 12_200] {
+            let payload = vec![0x42u8; payload_len];
+            for _ in 0..16 {
+                let wire = seal_pq_envelope(alice.public_key(), &payload)?;
+                assert!(
+                    matches!(wire.len(), 16_384 | 20_480 | 24_576),
+                    "unexpected wire size {} for payload_len {payload_len}",
+                    wire.len()
+                );
+                observed_sizes.insert(wire.len());
+                assert_eq!(open_pq_envelope(&alice, &wire)?, payload);
+            }
+        }
+        // Across 48 independent seals, random jitter should hit > 1 distinct bucket size.
+        assert!(observed_sizes.len() >= 2);
+
+        // Pre-handshake bucketed padding matches the exact same size set.
+        let pre = pad_to_randomized_bucket(b"invite-fetch")?;
+        assert!(matches!(pre.len(), 16_384 | 20_480 | 24_576));
+        assert_eq!(unpad_from_block_size(&pre)?, b"invite-fetch");
         Ok(())
     }
 }

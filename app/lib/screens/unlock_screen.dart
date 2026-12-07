@@ -260,8 +260,56 @@ class _UnlockScreenState extends State<UnlockScreen> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 18),
                     if (isSetup) ...<Widget>[
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHighest
+                              .withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: scheme.outlineVariant),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.hub_outlined,
+                                  size: 16,
+                                  color: scheme.primary,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Direktes Peer-to-Peer ohne zentrale Server',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '• Keine Telefonnummer, keine E-Mail und keine Server-Konten.\n'
+                              '• Für Einladungen und direkte Zustellung müssen beide Seiten verbunden sein (Offline-Nachrichten warten automatisch in der Warteschlange).\n'
+                              '• Beim Schließen des Fensters bleibt Subrosa über die Menüleiste erreichbar.',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    fontSize: 11.8,
+                                    height: 1.38,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
                       TextField(
                         controller: _nameCtrl,
                         enabled: !_loading,
@@ -289,6 +337,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                       controller: _passwordCtrl,
                       enabled: !_loading,
                       obscureText: _obscurePassword,
+                      onChanged: isSetup ? (_) => setState(() {}) : null,
                       textInputAction: isSetup
                           ? TextInputAction.next
                           : TextInputAction.done,
@@ -313,6 +362,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                       ),
                     ),
                     if (isSetup) ...<Widget>[
+                      PasswordStrengthBar(password: _passwordCtrl.text),
                       const SizedBox(height: 14),
                       TextField(
                         controller: _confirmCtrl,

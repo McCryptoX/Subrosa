@@ -58,7 +58,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     DesktopShell.registerCallbacks(
       onSyncNow: () {
-        if (!_syncing && _status.networkState == 'online') {
+        if (!_syncing) {
           _syncNow();
         }
       },
@@ -158,6 +158,18 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _syncNow() async {
     setState(() => _syncing = true);
     try {
+      if (_status.networkState != 'online' &&
+          _status.networkState != 'connecting') {
+        await api.startNetwork();
+        await _refreshAll();
+        if (mounted) {
+          setState(() {
+            _bannerMessage =
+                'Verbindungsaufbau gestartet – ausstehende Nachrichten werden automatisch zugestellt.';
+          });
+        }
+        return;
+      }
       final api.SyncStatsDto stats = await api.syncNow();
       await _refreshAll();
       if (mounted) {
@@ -517,29 +529,31 @@ class _HomeScreenState extends State<HomeScreen> {
     final (String label, Color bg, Color fg) = switch (_status.networkState) {
       'online' => switch (_status.reachabilityState) {
           'degraded_retry' => (
-              'Wiederverbindung…',
+              'Degraded (versuche neu…)',
               const Color(0xFF453214),
               const Color(0xFFFCD34D),
             ),
           'bootstrapping' => (
-              'Veröffentliche…',
+              'Bootstrapping',
               const Color(0xFF453214),
               const Color(0xFFFCD34D),
             ),
           _ => (
-              'Bereit',
+              'Online',
               const Color(0xFF134E3A),
               const Color(0xFF6EE7B7),
             ),
         },
       'connecting' => (
-          'Verbinde…',
+          'Bootstrapping',
           const Color(0xFF453214),
           const Color(0xFFFCD34D),
         ),
       'error' => ('Fehler', scheme.errorContainer, scheme.onErrorContainer),
       _ => ('Offline', scheme.surfaceContainerHighest, scheme.onSurfaceVariant),
     };
+    final bool isOfflineOrError =
+        _status.networkState != 'online' && _status.networkState != 'connecting';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
@@ -606,6 +620,45 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
+          if (isOfflineOrError || _status.pendingOutbound > 0) ...<Widget>[
+            const SizedBox(height: 6),
+            InkWell(
+              onTap: _syncing ? null : _syncNow,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    if (_syncing)
+                      const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.8),
+                      )
+                    else
+                      Icon(Icons.sync, size: 14, color: scheme.primary),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        isOfflineOrError
+                            ? 'Offline – manuell synchronisieren'
+                            : '${_status.pendingOutbound} wartend · Jetzt synchronisieren',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -728,10 +781,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(width: 8),
               IconButton(
-                tooltip: 'Ausgehende Warteschlange jetzt synchronisieren',
-                onPressed: _syncing || _status.networkState != 'online'
-                    ? null
-                    : _syncNow,
+                tooltip: 'Jetzt synchronisieren',
+                onPressed: _syncing ? null : _syncNow,
                 icon: _syncing
                     ? const SizedBox(
                         width: 18,
@@ -743,6 +794,24 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        if (conversation.state == 'recovering')
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: const Color(0xFF0F291E),
+            child: const Row(
+              children: <Widget>[
+                Icon(Icons.sync_lock, size: 16, color: Color(0xFF6EE7B7)),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Stiller Schlüssel-Abgleich aktiv – Sitzung wird automatisch bestätigt, sobald der Kontakt verbunden ist.',
+                    style: TextStyle(fontSize: 12, color: Color(0xFFA7F3D0)),
+                  ),
+                ),
+              ],
+            ),
+          ),
         Expanded(
           child: _messages.isEmpty
               ? Center(
@@ -878,20 +947,45 @@ class _MessageBubble extends StatelessWidget {
     final ColorScheme scheme = Theme.of(context).colorScheme;
 
     if (message.deliveryStatus == 'system_notice') {
+      final bool isKeyRenewal =
+          message.bodyText.contains('Sitzungsschlüssel erneuert');
       return Center(
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 8),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest.withValues(alpha: 0.7),
+            color: isKeyRenewal
+                ? const Color(0xFF0F291E)
+                : scheme.surfaceContainerHighest.withValues(alpha: 0.7),
             borderRadius: BorderRadius.circular(20),
+            border: isKeyRenewal
+                ? Border.all(
+                    color: const Color(0xFF34D399).withValues(alpha: 0.45),
+                  )
+                : null,
           ),
-          child: Text(
-            message.bodyText,
-            style: Theme.of(context)
-                .textTheme
-                .labelSmall
-                ?.copyWith(color: scheme.onSurfaceVariant),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (isKeyRenewal) ...<Widget>[
+                const Icon(
+                  Icons.verified_user_outlined,
+                  size: 14,
+                  color: Color(0xFF6EE7B7),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Flexible(
+                child: Text(
+                  message.bodyText,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: isKeyRenewal
+                            ? const Color(0xFFA7F3D0)
+                            : scheme.onSurfaceVariant,
+                      ),
+                ),
+              ),
+            ],
           ),
         ),
       );

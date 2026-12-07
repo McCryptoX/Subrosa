@@ -21,12 +21,13 @@ use crate::{
     },
     crypto::{
         DeviceSigningKey, PqTransportKeypair, PqTransportPublicKey, compute_verification_code,
-        seal_pq_envelope,
+        pad_to_randomized_bucket, seal_pq_envelope, unpad_from_block_size,
     },
     error::{Result, SubrosaError},
     identity::{
-        DeviceCert, OneTimeInviteToken, RootIdentityKey, compute_verification_emojis,
-        hash_invite_secret,
+        COMPACT_INVITE_PREFIX, CompactInviteToken, DeviceCert, InviteFetchRequest,
+        OneTimeInviteToken, RootIdentityKey, compute_verification_emojis, hash_invite_secret,
+        hash_root_pubkey_pin,
     },
     keystore::{
         KeyStoreBackend, KeyStoreProvider, MasterKeyMaterial, unwrap_secret_bytes,
@@ -40,7 +41,8 @@ use crate::{
         OneTimeInviteRecord, OutboundQueueItem, Storage, current_unix_ts,
     },
     transport::{
-        EndpointHandle, NetworkConfig, ProxyConfig, TransportMode, derive_onion_endpoint_from_seed,
+        EndpointHandle, InviteStreamReply, NetworkConfig, ProxyConfig, TransportMode,
+        derive_onion_endpoint_from_seed,
     },
 };
 
@@ -224,14 +226,26 @@ pub enum WireEnvelope {
         /// Optional E2EE sender display name so 3+ person groups show real names immediately.
         #[serde(default)]
         sender_display_name: Option<String>,
-        /// Monotonic Lamport clock.
+        /// Monotonic Lamport clock (legacy outer fallback; v2 seals inside MLS).
         lamport_clock: u64,
-        /// Sender UNIX timestamp.
+        /// Sender UNIX timestamp (legacy outer fallback; v2 seals inside MLS).
         created_at: i64,
+        /// Sender's MLS epoch for distinguishing delayed Commits (`RemoteAhead`) from true forks.
+        #[serde(default)]
+        mls_epoch: Option<u64>,
         /// Sender's current epoch authenticator (for fork detection).
         epoch_authenticator_b64: String,
         /// Serialized MLS `PrivateMessage` ciphertext (base64url).
         mls_ciphertext_b64: String,
+    },
+    /// Authenticated live rotation of the sender's outer `ML-KEM-1024 + X25519` transport keys.
+    TransportKeyUpdate {
+        /// Protocol version (`1`).
+        version: u16,
+        /// Sender account ID.
+        sender_account_id: String,
+        /// Newly dual-signed `DeviceCert` (`sequence_number > prior`) carrying fresh PQ transport keys.
+        device_cert: DeviceCert,
     },
     /// End-to-end MLS-encrypted read receipt confirming when messages were viewed.
     ReadReceipt {
@@ -307,7 +321,17 @@ pub enum InboundAction {
         /// Highest known sequence number already accepted.
         known_seq: u64,
     },
+    /// Accepted an authenticated live rotation of a contact's outer PQ transport keys.
+    TransportKeyRotated {
+        /// Remote contact account ID.
+        contact_account_id: String,
+        /// New accepted certificate sequence number.
+        new_sequence: u64,
+    },
 }
+
+/// Maximum UTF-8 byte length of a single user text message (16 KB).
+pub const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 
 /// Unlocked local Subrosa engine managing identity, MLS groups, backup/re-sync, and queue persistence.
 pub struct SubrosaEngine {
@@ -315,6 +339,7 @@ pub struct SubrosaEngine {
     master_keys: MasterKeyMaterial,
     device_seed: SecretBox<[u8; 32]>,
     pq_keys: PqTransportKeypair,
+    previous_pq_keys: Option<PqTransportKeypair>,
     signing_key: DeviceSigningKey,
     local_account: LocalAccountRecord,
     local_device: LocalDeviceRecord,
@@ -432,6 +457,7 @@ impl SubrosaEngine {
             master_keys,
             device_seed,
             pq_keys,
+            previous_pq_keys: None,
             signing_key,
             local_account,
             local_device,
@@ -504,6 +530,7 @@ impl SubrosaEngine {
             master_keys,
             device_seed,
             pq_keys,
+            previous_pq_keys: None,
             signing_key,
             local_account: account,
             local_device: device,
@@ -958,6 +985,130 @@ impl SubrosaEngine {
         &self.signing_key
     }
 
+    fn open_outer_envelope(&self, frame: &[u8]) -> Result<Vec<u8>> {
+        match self.pq_keys.open_envelope(frame) {
+            Ok(pt) => Ok(pt),
+            Err(primary_err) => {
+                if let Some(ref prev) = self.previous_pq_keys
+                    && let Ok(pt) = prev.open_envelope(frame)
+                {
+                    return Ok(pt);
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    /// Zeroizes any retained grace-period outer PQ transport keypair so frames sealed to
+    /// pre-rotation transport keys become permanently undecryptable (device-level outer FS).
+    pub fn clear_previous_outer_keys(&mut self) {
+        self.previous_pq_keys = None;
+    }
+
+    /// Rotates this device's outer `ML-KEM-1024 + X25519` transport keypair, signs a higher-sequence
+    /// hybrid `DeviceCert` v2 (`Ed25519 + ML-DSA-87`), retains the prior keypair in memory for
+    /// in-flight frame drain until [`Self::clear_previous_outer_keys`] or lock, and enqueues
+    /// authenticated `TransportKeyUpdate` envelopes to all active peers without disrupting MLS groups.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if root key unlock, key derivation, cert signing, or SQL write fails.
+    pub fn rotate_outer_transport_keys(&mut self, keystore: &dyn KeyStoreProvider) -> Result<u64> {
+        let ep = EndpointHandle::parse(&self.local_device.endpoint_handle)?;
+        let root_key = self.unlock_root_key()?;
+        let now = current_unix_ts();
+        let new_seq = self
+            .local_account
+            .root_cert_sequence
+            .max(self.local_device.device_cert_seq)
+            .saturating_add(1);
+
+        let mut raw_dev_seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut raw_dev_seed);
+        let wrapped_dev_seed =
+            keystore.wrap_seed(&self.master_keys, &self.local_device.device_id, &raw_dev_seed)?;
+        let new_device_seed = SecretBox::new(Box::new(raw_dev_seed));
+        raw_dev_seed.zeroize();
+
+        let new_pq_keys = PqTransportKeypair::from_device_seed(new_device_seed.expose_secret())?;
+        let new_signing_key = DeviceSigningKey::from_device_seed(new_device_seed.expose_secret())?;
+
+        let new_cert = DeviceCert::sign_new(
+            &root_key,
+            &self.local_device.device_id,
+            &new_signing_key.public_key_bytes(),
+            &new_pq_keys.public_key().x25519_pk,
+            &new_pq_keys.public_key().mlkem1024_ek,
+            &ep,
+            now,
+            new_seq,
+            false,
+        )?;
+        drop(root_key);
+        let cert_bytes =
+            serde_json::to_vec(&new_cert).map_err(|_| SubrosaError::Serialization("cert encode"))?;
+
+        self.local_account.root_cert_sequence = new_seq;
+        self.local_device.signing_pubkey_ed25519 = new_signing_key.public_key_bytes().to_vec();
+        self.local_device.transport_pubkey_x25519 = new_pq_keys.public_key().x25519_pk.to_vec();
+        self.local_device
+            .transport_pubkey_mlkem1024
+            .clone_from(&new_pq_keys.public_key().mlkem1024_ek);
+        self.local_device.wrapped_device_seed = wrapped_dev_seed;
+        self.local_device.device_cert_seq = new_seq;
+        self.local_device.device_cert_bytes = Some(cert_bytes);
+
+        self.storage.upsert_local_account(&self.local_account)?;
+        self.storage.upsert_local_device(&self.local_device)?;
+
+        let old_pq = std::mem::replace(&mut self.pq_keys, new_pq_keys);
+        self.previous_pq_keys = Some(old_pq);
+        self.device_seed = new_device_seed;
+        self.signing_key = new_signing_key;
+
+        let update_env = WireEnvelope::TransportKeyUpdate {
+            version: 1,
+            sender_account_id: self.local_account.account_id.clone(),
+            device_cert: new_cert,
+        };
+        let update_json = serde_json::to_vec(&update_env)
+            .map_err(|_| SubrosaError::Serialization("transport key update encode"))?;
+
+        let mut notified_devices = BTreeSet::new();
+        for conv in self.storage.list_conversations()? {
+            for m in self.storage.list_active_members(&conv.conversation_id)? {
+                if m.device_id == self.local_device.device_id
+                    || !notified_devices.insert(m.device_id.clone())
+                {
+                    continue;
+                }
+                let Some(peer_dev) = self.storage.get_contact_device(&m.device_id)? else {
+                    continue;
+                };
+                if peer_dev.status != "active" {
+                    continue;
+                }
+                let recipient_pk = pq_pk_from_device(&peer_dev)?;
+                let padded_frame = seal_pq_envelope(&recipient_pk, &update_json)?;
+                self.storage.enqueue_outbound(&OutboundQueueItem {
+                    queue_id: format!("q-{}", Uuid::new_v4()),
+                    conversation_id: conv.conversation_id.clone(),
+                    target_device_id: peer_dev.device_id,
+                    related_message_id: None,
+                    envelope_kind: "application".into(),
+                    padded_payload: padded_frame,
+                    state: "pending".into(),
+                    attempt_count: 0,
+                    next_retry_at: now,
+                    last_error_code: None,
+                    created_at: now,
+                    updated_at: now,
+                })?;
+            }
+        }
+
+        Ok(new_seq)
+    }
+
     /// Generates a Zero-Metadata, time-limited single-use `subrosa://invite/...` token bound to
     /// `invite_endpoint` and a freshly minted MLS `KeyPackage`.
     ///
@@ -968,6 +1119,23 @@ impl SubrosaEngine {
         invite_endpoint: &EndpointHandle,
         ttl_secs: i64,
     ) -> Result<String> {
+        let (_compact, full) = self.create_compact_one_time_invite(invite_endpoint, ttl_secs)?;
+        Ok(full)
+    }
+
+    /// Generates a single-use invite and returns `(compact_v2_token, full_v1_offline_token)`.
+    ///
+    /// `compact_v2_token` (`subrosa://inv2/...`, ~215 chars) fits inside a single QR code or short
+    /// message; peers use it to fetch the full PQ `KeyPackage` + `DeviceCert` over `invite_endpoint`
+    /// inside an ephemeral `ML-KEM-1024 + X25519` envelope pinned to `RootIdentityKey`.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if key package generation, cert signing, or DB write fails.
+    pub fn create_compact_one_time_invite(
+        &mut self,
+        invite_endpoint: &EndpointHandle,
+        ttl_secs: i64,
+    ) -> Result<(String, String)> {
         let cert = self.current_or_sign_device_cert()?;
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let (_, _, kp_bytes) = MlsService::generate_identity_and_key_package(
@@ -997,7 +1165,15 @@ impl SubrosaEngine {
             created_at: now,
         })?;
 
-        let token = OneTimeInviteToken {
+        let root_pin = hash_root_pubkey_pin(&self.local_account.root_signing_pubkey);
+        let compact = CompactInviteToken {
+            v: 2,
+            ep: invite_endpoint.as_str().to_owned(),
+            s: invite_secret_b64.clone(),
+            rk: URL_SAFE_NO_PAD.encode(root_pin),
+            exp: expires_at,
+        };
+        let full = OneTimeInviteToken {
             version: 1,
             account_id: self.local_account.account_id.clone(),
             invite_id,
@@ -1007,7 +1183,150 @@ impl SubrosaEngine {
             expires_at,
             device_cert: cert,
         };
-        token.encode_token()
+        Ok((compact.encode_token()?, full.encode_token()?))
+    }
+
+    /// Builds an ephemeral PQ-protected [`InviteFetchRequest`] for a `subrosa://inv2/...` token.
+    ///
+    /// Performs immediate offline expiration checking before any network circuit is opened.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if the compact token is malformed or already expired (`"invite_expired"`).
+    pub fn prepare_compact_invite_fetch(
+        raw_token: &str,
+        now_unix: i64,
+    ) -> Result<(CompactInviteToken, EndpointHandle, PqTransportKeypair, Vec<u8>)> {
+        let compact = CompactInviteToken::decode_token(raw_token)?;
+        if compact.exp < now_unix {
+            return Err(SubrosaError::Serialization("invite_expired"));
+        }
+        let endpoint = EndpointHandle::parse(&compact.ep)?;
+        let ephemeral_pq = PqTransportKeypair::generate_random()?;
+        let req = InviteFetchRequest {
+            version: 2,
+            invite_secret_b64: compact.s.clone(),
+            reply_mlkem1024_ek_b64: URL_SAFE_NO_PAD.encode(&ephemeral_pq.public_key().mlkem1024_ek),
+            reply_x25519_pk_b64: URL_SAFE_NO_PAD.encode(ephemeral_pq.public_key().x25519_pk),
+        };
+        let req_json = serde_json::to_vec(&req)
+            .map_err(|_| SubrosaError::Serialization("invite fetch encode failed"))?;
+        let padded = pad_to_randomized_bucket(&req_json)?;
+        Ok((compact, endpoint, ephemeral_pq, padded))
+    }
+
+    /// Decrypts a fetched `OneTimeInviteToken` bundle using the one-shot ephemeral PQ keypair and
+    /// cryptographically verifies the `RootIdentityKey` pin + dual `Ed25519 + ML-DSA-87` `DeviceCert`.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] on AEAD failure, root-key pin mismatch (`"invite_pin_mismatch"`),
+    /// secret/endpoint binding mismatch, or invalid `DeviceCert` signature.
+    pub fn verify_fetched_invite_response(
+        compact: &CompactInviteToken,
+        ephemeral_pq: &PqTransportKeypair,
+        response_frame: &[u8],
+    ) -> Result<String> {
+        let mut bundle_json = ephemeral_pq.open_envelope(response_frame)?;
+        let full: OneTimeInviteToken = serde_json::from_slice(&bundle_json)
+            .map_err(|_| SubrosaError::Serialization("invalid fetched invite bundle"))?;
+        bundle_json.zeroize();
+
+        if full.version != 1
+            || full.invite_endpoint != compact.ep
+            || full.invite_secret_b64 != compact.s
+        {
+            return Err(SubrosaError::Serialization("invite_binding_mismatch"));
+        }
+        let root_pk = full.device_cert.extract_root_pubkey()?;
+        compact.verify_root_pubkey_pin(&root_pk)?;
+        full.device_cert.verify(&root_pk)?;
+        full.encode_token()
+    }
+
+    /// Handles an inbound frame on the rotatable invite Onion Service listener:
+    /// - Valid `InviteAccept` -> atomically consumes invite & returns [`InviteStreamReply::Ack`].
+    /// - Valid `InviteFetchRequest` -> seals full `OneTimeInviteToken` to requester's ephemeral
+    ///   PQ keypair without consuming yet & returns [`InviteStreamReply::Payload`].
+    /// - Invalid, expired, or already-consumed secret -> [`InviteStreamReply::SilentDrop`] (0 bytes).
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] only on unexpected local database failure.
+    pub fn handle_incoming_invite_exchange(&self, frame: &[u8]) -> Result<InviteStreamReply> {
+        if self.process_incoming_invite_frame(frame)? {
+            return Ok(InviteStreamReply::Ack);
+        }
+
+        let Ok(mut unpadded) = unpad_from_block_size(frame) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        let Ok(req) = serde_json::from_slice::<InviteFetchRequest>(&unpadded) else {
+            unpadded.zeroize();
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        unpadded.zeroize();
+
+        if req.version != 2 {
+            return Ok(InviteStreamReply::SilentDrop);
+        }
+        let Ok(mut secret_bytes) = URL_SAFE_NO_PAD.decode(&req.invite_secret_b64) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        if secret_bytes.len() != 32 {
+            secret_bytes.zeroize();
+            return Ok(InviteStreamReply::SilentDrop);
+        }
+        let secret_hash = hash_invite_secret(&secret_bytes);
+        secret_bytes.zeroize();
+
+        let now = current_unix_ts();
+        let Some(record) = self
+            .storage
+            .find_valid_invite_by_secret_hash(&secret_hash, now)?
+        else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+
+        let Ok(reply_ek) = URL_SAFE_NO_PAD.decode(&req.reply_mlkem1024_ek_b64) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        let Ok(reply_x_vec) = URL_SAFE_NO_PAD.decode(&req.reply_x25519_pk_b64) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        let Ok(reply_x): std::result::Result<[u8; 32], _> = reply_x_vec.as_slice().try_into() else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        if reply_ek.len() != 1568 {
+            return Ok(InviteStreamReply::SilentDrop);
+        }
+        let Some(ref cert_bytes) = self.local_device.device_cert_bytes else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        let Ok(device_cert) = serde_json::from_slice::<DeviceCert>(cert_bytes) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+
+        let full_bundle = OneTimeInviteToken {
+            version: 1,
+            account_id: self.local_account.account_id.clone(),
+            invite_id: record.invite_id,
+            invite_secret_b64: req.invite_secret_b64,
+            invite_endpoint: record.invite_endpoint,
+            mls_key_package_b64: URL_SAFE_NO_PAD.encode(record.mls_key_package_bytes),
+            expires_at: record.expires_at,
+            device_cert,
+        };
+        let Ok(mut bundle_json) = serde_json::to_vec(&full_bundle) else {
+            return Ok(InviteStreamReply::SilentDrop);
+        };
+        let requester_pq_key = PqTransportPublicKey {
+            mlkem1024_ek: reply_ek,
+            x25519_pk: reply_x,
+        };
+        let sealed = seal_pq_envelope(&requester_pq_key, &bundle_json);
+        bundle_json.zeroize();
+        match sealed {
+            Ok(payload) => Ok(InviteStreamReply::Payload(payload)),
+            Err(_) => Ok(InviteStreamReply::SilentDrop),
+        }
     }
 
     /// Validates and consumes a received single-use invite acceptance frame.
@@ -1018,7 +1337,7 @@ impl SubrosaEngine {
     /// # Errors
     /// Returns [`SubrosaError`] only on unexpected internal storage failure.
     pub fn process_incoming_invite_frame(&self, frame: &[u8]) -> Result<bool> {
-        let Ok(mut plaintext_json) = self.pq_keys.open_envelope(frame) else {
+        let Ok(mut plaintext_json) = self.open_outer_envelope(frame) else {
             return Ok(false);
         };
         let Ok(envelope) = serde_json::from_slice::<WireEnvelope>(&plaintext_json) else {
@@ -1101,6 +1420,9 @@ impl SubrosaEngine {
         custom_title: Option<&str>,
     ) -> Result<(String, String, String)> {
         let trimmed = token.trim();
+        if trimmed.starts_with(COMPACT_INVITE_PREFIX) {
+            return Err(SubrosaError::Serialization("compact_invite_requires_fetch"));
+        }
         if trimmed.starts_with(INVITE_PREFIX) {
             return self.accept_one_time_invite_and_start_chat(trimmed, custom_title);
         }
@@ -1976,6 +2298,7 @@ impl SubrosaEngine {
             master_keys,
             device_seed,
             pq_keys,
+            previous_pq_keys: None,
             signing_key,
             local_account,
             local_device,
@@ -2264,6 +2587,9 @@ impl SubrosaEngine {
     /// # Errors
     /// Returns [`SubrosaError`] if the conversation is missing, MLS encryption fails, or queuing fails.
     pub fn queue_text_message(&self, conversation_id: &str, body_text: &str) -> Result<String> {
+        if body_text.len() > MAX_MESSAGE_TEXT_BYTES {
+            return Err(SubrosaError::Padding("message body exceeds 16 KB limit"));
+        }
         let message_id = format!("msg-{}", Uuid::new_v4());
         self.encrypt_and_enqueue_message(conversation_id, &message_id, body_text, false)?;
         Ok(message_id)
@@ -2304,13 +2630,6 @@ impl SubrosaEngine {
         let mut group = MlsService::load_group(&provider, &conv.mls_group_id)?;
         let signer = self.load_own_mls_signer(&provider, &group)?;
 
-        let mls_ct = MlsService::encrypt_application_message(
-            &provider,
-            &mut group,
-            &signer,
-            body_text.as_bytes(),
-        )?;
-
         let now = current_unix_ts();
         let existing_msgs = self.storage.list_messages(conversation_id)?;
         let lamport_clock = existing_msgs
@@ -2319,6 +2638,24 @@ impl SubrosaEngine {
             .max()
             .unwrap_or(0)
             + 1;
+
+        let inner_payload = MlsApplicationPayload {
+            v: 2,
+            body_text: body_text.to_owned(),
+            sender_display_name: Some(self.local_account.display_name.clone()),
+            lamport_clock,
+            created_at: now,
+        };
+        let mut inner_bytes = serde_json::to_vec(&inner_payload)
+            .map_err(|_| SubrosaError::Serialization("mls inner payload encode"))?;
+        let mls_ct = MlsService::encrypt_application_message(
+            &provider,
+            &mut group,
+            &signer,
+            &inner_bytes,
+        )?;
+        inner_bytes.zeroize();
+        let current_epoch = group.epoch().as_u64();
 
         if reuse_existing_row {
             self.storage
@@ -2329,7 +2666,7 @@ impl SubrosaEngine {
                 conversation_id: conversation_id.to_owned(),
                 sender_account_id: self.local_account.account_id.clone(),
                 sender_device_id: self.local_device.device_id.clone(),
-                mls_epoch: group.epoch().as_u64(),
+                mls_epoch: current_epoch,
                 mls_generation: 0,
                 lamport_clock,
                 body_text: body_text.to_owned(),
@@ -2341,14 +2678,17 @@ impl SubrosaEngine {
             })?;
         }
 
+        // Sensitive metadata (`sender_display_name`, `lamport_clock`, `created_at`) is sealed
+        // inside the epoch/generation-ratcheted MLS `PrivateMessage`, keeping outer fields zeroed.
         let envelope = WireEnvelope::ApplicationText {
             conversation_id: conversation_id.to_owned(),
             message_id: message_id.to_owned(),
             sender_account_id: self.local_account.account_id.clone(),
             sender_device_id: self.local_device.device_id.clone(),
-            sender_display_name: Some(self.local_account.display_name.clone()),
-            lamport_clock,
-            created_at: now,
+            sender_display_name: None,
+            lamport_clock: 0,
+            created_at: 0,
+            mls_epoch: Some(current_epoch),
             epoch_authenticator_b64: URL_SAFE_NO_PAD
                 .encode(group.epoch_authenticator().as_slice()),
             mls_ciphertext_b64: URL_SAFE_NO_PAD.encode(mls_ct),
@@ -2414,8 +2754,9 @@ impl SubrosaEngine {
     ///
     /// # Errors
     /// Returns [`SubrosaError`] on envelope tampering, invalid MLS state, or SQL failure.
+    #[allow(clippy::too_many_lines)]
     pub fn process_incoming_wire_frame(&self, frame: &[u8]) -> Result<InboundAction> {
-        let mut plaintext_json = self.pq_keys.open_envelope(frame)?;
+        let mut plaintext_json = self.open_outer_envelope(frame)?;
         let envelope: WireEnvelope = serde_json::from_slice(&plaintext_json)
             .map_err(|_| SubrosaError::Serialization("wire envelope decode"))?;
         plaintext_json.zeroize();
@@ -2478,6 +2819,7 @@ impl SubrosaEngine {
                 sender_display_name,
                 lamport_clock,
                 created_at,
+                mls_epoch,
                 epoch_authenticator_b64,
                 mls_ciphertext_b64,
             } => self.handle_inbound_application_text(
@@ -2489,10 +2831,16 @@ impl SubrosaEngine {
                 sender_display_name.as_deref(),
                 lamport_clock,
                 created_at,
+                mls_epoch,
                 &epoch_authenticator_b64,
                 &mls_ciphertext_b64,
                 now,
             ),
+            WireEnvelope::TransportKeyUpdate {
+                sender_account_id,
+                device_cert,
+                ..
+            } => self.handle_inbound_transport_key_update(&sender_account_id, &device_cert, now),
             WireEnvelope::ReadReceipt {
                 conversation_id,
                 mls_ciphertext_b64,
@@ -2997,11 +3345,18 @@ impl SubrosaEngine {
             .decode(commit_b64)
             .map_err(|_| SubrosaError::Serialization("invalid commit bytes"))?;
         let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
+        let leaves_before = group.members().count();
         match MlsService::process_incoming(provider, &mut group, &commit_bytes)? {
             ProcessedMlsEvent::CommitApplied {
                 new_epoch,
                 epoch_authenticator,
             } => {
+                let leaves_after = group.members().count();
+                let membership_changed = !member_devices.is_empty() || leaves_before != leaves_after;
+                if membership_changed {
+                    self.storage
+                        .pause_queued_messages_for_membership_change(conversation_id)?;
+                }
                 self.apply_member_certs(member_certs, now)?;
                 for (acc_id, dev_id) in member_devices {
                     let leaf_idx = MlsService::find_member_leaf_index(&group, dev_id.as_bytes())
@@ -3038,7 +3393,7 @@ impl SubrosaEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_inbound_application_text(
         &self,
         provider: &SubrosaMlsProvider<'_>,
@@ -3046,9 +3401,10 @@ impl SubrosaEngine {
         message_id: String,
         sender_account_id: String,
         sender_device_id: String,
-        sender_display_name: Option<&str>,
-        lamport_clock: u64,
-        created_at: i64,
+        outer_sender_display_name: Option<&str>,
+        outer_lamport_clock: u64,
+        outer_created_at: i64,
+        sender_mls_epoch: Option<u64>,
         epoch_authenticator_b64: &str,
         mls_ciphertext_b64: &str,
         now: i64,
@@ -3062,17 +3418,28 @@ impl SubrosaEngine {
         let remote_auth = URL_SAFE_NO_PAD
             .decode(epoch_authenticator_b64)
             .map_err(|_| SubrosaError::Serialization("invalid authenticator"))?;
-        if detect_fork(
-            group.epoch().as_u64(),
+        let local_epoch = group.epoch().as_u64();
+        let remote_epoch = sender_mls_epoch.unwrap_or(local_epoch);
+        match detect_fork(
+            local_epoch,
             group.epoch_authenticator().as_slice(),
-            group.epoch().as_u64(),
+            remote_epoch,
             &remote_auth,
-        ) == ForkStatus::ForkDetected
-        {
-            conv.state = "fork_detected".into();
-            conv.updated_at = now;
-            self.storage.upsert_conversation(&conv)?;
-            return Ok(InboundAction::ForkDetected(conversation_id.to_owned()));
+        ) {
+            ForkStatus::ForkDetected => {
+                conv.state = "fork_detected".into();
+                conv.updated_at = now;
+                self.storage.upsert_conversation(&conv)?;
+                return Ok(InboundAction::ForkDetected(conversation_id.to_owned()));
+            }
+            ForkStatus::RemoteAhead => {
+                // Sender is at a newer epoch whose MLS Commit has not arrived yet;
+                // withhold ACK so sender's outbound queue retries after the Commit lands.
+                return Err(SubrosaError::Mls(
+                    "remote epoch ahead; awaiting in-flight commit".into(),
+                ));
+            }
+            ForkStatus::InSync | ForkStatus::LocalAhead => {}
         }
 
         let mls_ct = URL_SAFE_NO_PAD
@@ -3082,9 +3449,38 @@ impl SubrosaEngine {
             ProcessedMlsEvent::ApplicationMessage {
                 plaintext, epoch, ..
             } => {
-                let body_text = String::from_utf8(plaintext)
-                    .map_err(|_| SubrosaError::Mls("non-utf8 message body".into()))?;
-                if let Some(clean_name) = sender_display_name
+                let (body_text, resolved_display_name, lamport_clock, created_at) =
+                    if let Ok(inner) = serde_json::from_slice::<MlsApplicationPayload>(&plaintext)
+                        && inner.v == 2
+                    {
+                        let ts = if inner.created_at > 0 {
+                            inner.created_at
+                        } else {
+                            now
+                        };
+                        (
+                            inner.body_text,
+                            inner.sender_display_name,
+                            inner.lamport_clock,
+                            ts,
+                        )
+                    } else {
+                        let text = String::from_utf8(plaintext)
+                            .map_err(|_| SubrosaError::Mls("non-utf8 message body".into()))?;
+                        let ts = if outer_created_at > 0 {
+                            outer_created_at
+                        } else {
+                            now
+                        };
+                        (
+                            text,
+                            outer_sender_display_name.map(str::to_owned),
+                            outer_lamport_clock,
+                            ts,
+                        )
+                    };
+                if let Some(clean_name) = resolved_display_name
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
@@ -3118,6 +3514,62 @@ impl SubrosaEngine {
             }
             _ => Err(SubrosaError::Mls("expected application message".into())),
         }
+    }
+
+    fn handle_inbound_transport_key_update(
+        &self,
+        sender_account_id: &str,
+        cert: &DeviceCert,
+        now: i64,
+    ) -> Result<InboundAction> {
+        let root_pk = cert.extract_root_pubkey()?;
+        let contact = self
+            .storage
+            .get_contact(sender_account_id)?
+            .ok_or(SubrosaError::Crypto("unknown contact on transport key update"))?;
+        if contact.root_signing_pubkey != root_pk {
+            return Err(SubrosaError::Crypto(
+                "root identity mismatch on transport key update",
+            ));
+        }
+        cert.verify(&root_pk)?;
+
+        if cert.sequence_number <= contact.last_device_cert_seq {
+            return Ok(InboundAction::CertSequenceConflict {
+                contact_account_id: contact.account_id,
+                received_seq: cert.sequence_number,
+                known_seq: contact.last_device_cert_seq,
+            });
+        }
+
+        let decoded = cert.decode_device_keys()?;
+        self.storage.upsert_contact(&ContactRecord {
+            account_id: contact.account_id.clone(),
+            display_name: contact.display_name,
+            local_alias: contact.local_alias,
+            root_signing_pubkey: root_pk,
+            last_device_cert_seq: cert.sequence_number,
+            trust_state: contact.trust_state,
+            created_at: contact.created_at,
+            updated_at: now,
+        })?;
+        self.storage.upsert_contact_device(&ContactDeviceRecord {
+            device_id: cert.device_id.clone(),
+            account_id: contact.account_id.clone(),
+            signing_pubkey_ed25519: decoded.ed25519_pk,
+            transport_pubkey_x25519: decoded.x25519_pk,
+            transport_pubkey_mlkem1024: decoded.mlkem1024_ek,
+            endpoint_handle: decoded.endpoint.as_str().to_owned(),
+            status: "active".into(),
+            device_cert_bytes: serde_json::to_vec(cert).ok(),
+            last_seen_at: Some(now),
+            added_at: now,
+        })?;
+
+        Ok(InboundAction::TransportKeyRotated {
+            contact_account_id: contact.account_id,
+            new_sequence: cert.sequence_number,
+        })
     }
 
     fn handle_inbound_read_receipt(
@@ -3254,6 +3706,15 @@ impl SubrosaEngine {
     pub const fn master_keys(&self) -> &MasterKeyMaterial {
         &self.master_keys
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MlsApplicationPayload {
+    v: u8,
+    body_text: String,
+    sender_display_name: Option<String>,
+    lamport_clock: u64,
+    created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3970,6 +4431,138 @@ mod tests {
             .get_message(&m3)?
             .ok_or_else(|| SubrosaError::Storage("missing m3".into()))?;
         assert!(a_m3.read_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn outer_transport_key_rotation_achieves_device_fs_without_mls_disruption() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+
+        // Capture a wire frame encrypted to Bob's initial outer transport keypair (seq = 1).
+        let _ = alice.queue_text_message(&conv_id, "Vor Rotation")?;
+        let pre_rot_frame = alice.storage().list_due_outbound(i64::MAX)?[0]
+            .padded_payload
+            .clone();
+        assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
+
+        // Also queue an in-flight frame to Bob's old key right before Bob rotates!
+        let _ = alice.queue_text_message(&conv_id, "Während Rotation unterwegs")?;
+        let in_flight_frame = alice.storage().list_due_outbound(i64::MAX)?[0].clone();
+
+        // Bob rotates his outer ML-KEM-1024 + X25519 transport keypair (seq 1 -> 2).
+        let ks_b = Argon2idMasterPasswordProvider::new(
+            SecretString::from("test-pass-12345".to_owned()),
+            Argon2Params::fast_for_tests(),
+        );
+        let new_seq = bob.rotate_outer_transport_keys(&ks_b)?;
+        assert_eq!(new_seq, 2);
+
+        // Grace window allows the already-in-flight frame to still decrypt cleanly!
+        let _ = bob.process_incoming_wire_frame(&in_flight_frame.padded_payload)?;
+        let now = current_unix_ts();
+        alice.storage().update_outbound_state(
+            &in_flight_frame.queue_id,
+            "acked",
+            1,
+            now,
+            None,
+            now,
+        )?;
+
+        // Bob delivers TransportKeyUpdate to Alice; Alice pins Bob's new PQ transport key (seq 2)
+        // while keeping `verified` trust intact!
+        assert_eq!(deliver_due_frames(&bob, &[&alice])?, 1);
+        let bob_contact = alice
+            .storage()
+            .get_contact(bob.local_account_id())?
+            .ok_or_else(|| SubrosaError::Storage("missing bob contact".into()))?;
+        assert_eq!(bob_contact.last_device_cert_seq, 2);
+        assert_eq!(bob_contact.trust_state, "verified");
+
+        // Once Bob clears his grace-window key, past captured outer frames (`pre_rot_frame`)
+        // CANNOT be decrypted anymore — outer Forward Secrecy!
+        bob.clear_previous_outer_keys();
+        assert!(bob.pq_keys().open_envelope(&pre_rot_frame).is_err());
+        assert!(bob.process_incoming_wire_frame(&pre_rot_frame).is_err());
+
+        // Subsequent messages from Alice use Bob's new outer PQ transport key seamlessly.
+        let _ = alice.queue_text_message(&conv_id, "Nach Rotation geschützt")?;
+        assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
+        assert_eq!(
+            bob.storage()
+                .list_messages(&conv_id)?
+                .last()
+                .map(|m| m.body_text.as_str()),
+            Some("Nach Rotation geschützt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_invite_fetch_handshake_roundtrip_and_silent_drop() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+
+        let (compact_token, _full_v1) = bob.create_compact_one_time_invite(&ep_b, 3600)?;
+        assert!(compact_token.starts_with(COMPACT_INVITE_PREFIX));
+        assert!(compact_token.len() < 260);
+
+        // 1. Offline expiration check catches expired tokens immediately before network dial.
+        assert!(matches!(
+            SubrosaEngine::prepare_compact_invite_fetch(&compact_token, i64::MAX),
+            Err(SubrosaError::Serialization("invite_expired"))
+        ));
+
+        // 2. Alice prepares ephemeral PQ fetch request -> Bob returns sealed bundle (`Payload`).
+        let (compact_parsed, _target_ep, eph_pq, req_frame) =
+            SubrosaEngine::prepare_compact_invite_fetch(&compact_token, current_unix_ts())?;
+        let InviteStreamReply::Payload(resp_frame) =
+            bob.handle_incoming_invite_exchange(&req_frame)?
+        else {
+            return Err(SubrosaError::Transport("expected bundle payload".into()));
+        };
+
+        // 3. MITM test: wrong root-key pin in compact token MUST reject the fetched bundle!
+        let mut tampered_pin = compact_parsed.clone();
+        tampered_pin.rk = URL_SAFE_NO_PAD.encode([0xEEu8; 32]);
+        assert!(matches!(
+            SubrosaEngine::verify_fetched_invite_response(&tampered_pin, &eph_pq, &resp_frame),
+            Err(SubrosaError::Serialization("invite_pin_mismatch"))
+        ));
+
+        // 4. Genuine pin verifies cleanly and completes 1:1 handshake (`Ack`).
+        let resolved_full =
+            SubrosaEngine::verify_fetched_invite_response(&compact_parsed, &eph_pq, &resp_frame)?;
+        drop(eph_pq);
+        let (conv_id, _, code_a) =
+            alice.accept_invite_or_bundle_and_start_chat(&resolved_full, None)?;
+        let accept_frame = alice.storage().list_due_outbound(i64::MAX)?[0]
+            .padded_payload
+            .clone();
+        assert_eq!(
+            bob.handle_incoming_invite_exchange(&accept_frame)?,
+            InviteStreamReply::Ack
+        );
+        assert_eq!(
+            bob.compute_conversation_safety_code(&conv_id)?.as_deref(),
+            Some(code_a.as_str())
+        );
+
+        // 5. After consumption, both re-fetching and replaying InviteAccept return SilentDrop!
+        assert_eq!(
+            bob.handle_incoming_invite_exchange(&req_frame)?,
+            InviteStreamReply::SilentDrop
+        );
+        assert_eq!(
+            bob.handle_incoming_invite_exchange(&accept_frame)?,
+            InviteStreamReply::SilentDrop
+        );
         Ok(())
     }
 }

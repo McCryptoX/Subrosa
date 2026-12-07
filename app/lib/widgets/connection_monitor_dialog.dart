@@ -94,12 +94,27 @@ class _ConnectionMonitorDialogState extends State<_ConnectionMonitorDialog> {
       _actionBanner = null;
     });
     try {
+      if (_telemetry.networkState != 'online' &&
+          _telemetry.networkState != 'connecting') {
+        await api.startNetwork();
+        await _poll();
+        if (mounted) {
+          setState(() {
+            _actionBanner =
+                'Verbindungsaufbau gestartet – ausstehende Nachrichten werden automatisch zugestellt.';
+          });
+        }
+        return;
+      }
       final api.SyncStatsDto stats = await api.syncNow();
       await _poll();
       if (mounted) {
         setState(() {
           if (stats.attempted == 0) {
             _actionBanner = 'Keine fälligen Nachrichten in der Warteschlange.';
+          } else if (stats.delivered == 0 && stats.retried > 0) {
+            _actionBanner =
+                'Gegenstelle derzeit nicht erreichbar (${stats.retried} wartend). Automatischer Neuversuch aktiv.';
           } else {
             _actionBanner =
                 'Synchronisiert: ${stats.delivered} zugestellt, ${stats.retried} wartend.';
@@ -245,10 +260,7 @@ class ConnectionMonitorDialogFrame extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: <Widget>[
                         OutlinedButton.icon(
-                          onPressed:
-                              (telemetry.networkState == 'online' && !syncing)
-                                  ? onSyncNow
-                                  : null,
+                          onPressed: (!syncing && !busy) ? onSyncNow : null,
                           icon: syncing
                               ? const SizedBox(
                                   width: 14,
@@ -369,6 +381,8 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         _buildCircuitHero(t),
+        const SizedBox(height: 10),
+        _buildReachabilityBanner(t),
         if (effectiveError != null && effectiveError.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
           Container(
@@ -508,8 +522,8 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
               alignment: WrapAlignment.center,
               children: <Widget>[
                 _LayerTag(icon: Icons.alt_route, label: '3-Hop-Routing'),
-                _LayerTag(icon: Icons.view_module, label: '4-KB-Padding'),
-                _LayerTag(icon: Icons.shield_outlined, label: 'CNSA 2.0+ · BSI'),
+                _LayerTag(icon: Icons.view_module, label: '16–24 KB Raster'),
+                _LayerTag(icon: Icons.shield_outlined, label: 'CNSA 2.0 · BSI'),
                 _LayerTag(icon: Icons.public_off, label: 'Kein Clearnet'),
               ],
             ),
@@ -577,12 +591,90 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
                 primaryValue: t.lastRoundtripMs != null
                     ? '${t.lastRoundtripMs} ms'
                     : '— ms',
-                subtitle: '${t.pendingOutbound} ausgehend wartend',
+                subtitle:
+                    '${t.pendingOutbound} ausgehend wartend · ${_formatIdleSince(t.lastActivityUnix)}',
               ),
             ),
           ],
         );
       },
+    );
+  }
+
+  Widget _buildReachabilityBanner(api.ConnectionTelemetryDto t) {
+    final (String headline, String detail, Color color, IconData icon) =
+        switch (t.networkState) {
+      'online' => switch (t.mainEndpointState) {
+          'published' => (
+              'Online',
+              'Empfangsbereit für Einladungen & direkte Nachrichten',
+              const Color(0xFF34D399),
+              Icons.check_circle_outline,
+            ),
+          'degraded_retry' => (
+              'Degraded (versuche neu…)',
+              'Schaltkreis wird automatisch im Hintergrund erneuert',
+              const Color(0xFFFCD34D),
+              Icons.autorenew,
+            ),
+          _ => (
+              'Bootstrapping',
+              'Empfangs-Endpunkt wird im Netzwerk veröffentlicht (${t.bootstrapPercent} %)',
+              const Color(0xFFFCD34D),
+              Icons.hourglass_top_rounded,
+            ),
+        },
+      'connecting' => (
+          'Bootstrapping',
+          '${t.bootstrapPhase} (${t.bootstrapPercent} %)',
+          const Color(0xFFFCD34D),
+          Icons.hourglass_top_rounded,
+        ),
+      _ => (
+          'Offline – manuell synchronisieren',
+          t.pendingOutbound > 0
+              ? '${t.pendingOutbound} Nachricht(en) warten lokal verschlüsselt auf Verbindung'
+              : 'Klicke auf „Synchronisieren“ oder „Verbinden“, um erreichbar zu sein',
+          const Color(0xFF9CA3AF),
+          Icons.cloud_off_outlined,
+        ),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0B1410),
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: color.withValues(alpha: 0.38)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(icon, size: 17, color: color),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  headline,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                  ),
+                ),
+                Text(
+                  detail,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: Color(0xFFA7B8B0),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1246,11 +1338,35 @@ api.ConnectionTelemetryDto _emptyTelemetry() => api.ConnectionTelemetryDto(
 
 String _formatTransportMode(api.ConnectionTelemetryDto t) {
   final String mode = switch (t.transportMode) {
-    'obfs4' => 'Obfs4-Brücke',
-    'webtunnel' => 'WebTunnel-Brücke',
+    'bridge_obfs4' || 'obfs4' => 'Obfs4-Brücke',
+    'bridge_webtunnel' || 'webtunnel' => 'WebTunnel-Brücke',
+    'bridge_snowflake' || 'snowflake' => 'Snowflake-Brücke',
     _ => 'Direkt-Routing',
   };
   return t.proxyActive ? '$mode · Proxy' : mode;
+}
+
+String _formatIdleSince(Object? lastActivity) {
+  if (lastActivity == null) {
+    return 'noch keine Aktivität';
+  }
+  final int sec = lastActivity is int
+      ? lastActivity
+      : int.tryParse(lastActivity.toString()) ?? 0;
+  if (sec <= 0) {
+    return 'noch keine Aktivität';
+  }
+  final int nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final int diff = (nowSec - sec).clamp(0, 86400 * 30);
+  if (diff < 60) {
+    return 'aktiv gerade eben';
+  }
+  final int mins = diff ~/ 60;
+  if (mins < 60) {
+    return 'aktiv vor ${mins}m';
+  }
+  final int hours = mins ~/ 60;
+  return 'aktiv vor ${hours}h';
 }
 
 String _endpointLabel(String state) => switch (state) {

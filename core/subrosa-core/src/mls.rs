@@ -44,6 +44,10 @@ pub const MLS_OUT_OF_ORDER_TOLERANCE: u32 = 64;
 /// Maximum skipped decryption generations accepted forward within a single MLS epoch.
 pub const MLS_MAX_FORWARD_DISTANCE: u32 = 1000;
 
+/// Number of recent past MLS epochs retained for decrypting in-flight frames that cross
+/// an asynchronous serverless Commit over the overlay network.
+pub const MLS_MAX_PAST_EPOCHS: usize = 3;
+
 /// `OpenMLS` provider binding `openmls_libcrux_crypto` and our shared `SQLCipher` `Connection`.
 pub struct SubrosaMlsProvider<'conn> {
     crypto: CryptoProvider,
@@ -220,6 +224,7 @@ impl MlsService {
             .ciphersuite(SUBROSA_CIPHERSUITE)
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
+            .max_past_epochs(MLS_MAX_PAST_EPOCHS)
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(
                 MLS_OUT_OF_ORDER_TOLERANCE,
                 MLS_MAX_FORWARD_DISTANCE,
@@ -387,6 +392,7 @@ impl MlsService {
         let join_cfg = MlsGroupJoinConfig::builder()
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
+            .max_past_epochs(MLS_MAX_PAST_EPOCHS)
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(
                 MLS_OUT_OF_ORDER_TOLERANCE,
                 MLS_MAX_FORWARD_DISTANCE,

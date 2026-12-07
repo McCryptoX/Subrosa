@@ -37,6 +37,10 @@ void main() {
 
     expect(find.text('Subrosa'), findsOneWidget);
     expect(find.text('Neues lokales Profil einrichten'), findsOneWidget);
+    expect(
+      find.text('Direktes Peer-to-Peer ohne zentrale Server'),
+      findsOneWidget,
+    );
     expect(find.text('Anzeigename'), findsOneWidget);
     expect(find.text('Master-Passwort'), findsOneWidget);
     expect(find.text('Profil erstellen'), findsOneWidget);
@@ -47,6 +51,21 @@ void main() {
         findsOneWidget,
       );
     }
+
+    // Live passphrase strength feedback (weak -> strong)
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Master-Passwort'),
+      'kurz1234',
+    );
+    await tester.pump();
+    expect(find.textContaining('Passwort-Stärke: Schwach'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Master-Passwort'),
+      'KorrekteLangePassphraseMitZahlen2026!',
+    );
+    await tester.pump();
+    expect(find.text('Passwort-Stärke: Stark'), findsOneWidget);
     _assertNoForbiddenOpsecTerms(tester);
   });
 
@@ -267,6 +286,56 @@ void main() {
     expect(find.text('Gesehen'), findsOneWidget);
     expect(find.text('Zugestellt'), findsOneWidget);
     expect(find.text('Gesendet'), findsOneWidget);
+    _assertNoForbiddenOpsecTerms(tester);
+  });
+
+  testWidgets('ConnectionMonitorDialogFrame shows offline manual sync state cleanly', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    bool syncTapped = false;
+    final api.ConnectionTelemetryDto offlineDto = api.ConnectionTelemetryDto(
+      networkState: 'offline',
+      bootstrapPercent: 0,
+      bootstrapPhase: 'Getrennt',
+      mainEndpointState: 'offline',
+      inviteEndpointState: 'offline',
+      transportMode: 'bridge_webtunnel',
+      proxyActive: true,
+      framesSent: BigInt.zero,
+      framesReceived: BigInt.zero,
+      bytesSentPadded: BigInt.zero,
+      bytesReceivedPadded: BigInt.zero,
+      pendingOutbound: 3,
+      events: const <api.ConnectionEventDto>[],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: Builder(
+            builder: (BuildContext ctx) => ConnectionMonitorDialogFrame(
+              telemetry: offlineDto,
+              onClose: () {},
+              onOpenNetworkSettings: () {},
+              onSyncNow: () => syncTapped = true,
+              onToggleConnection: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Offline – manuell synchronisieren'), findsOneWidget);
+    expect(find.text('WebTunnel-Brücke · Proxy'), findsWidgets);
+    await tester.tap(find.text('Synchronisieren'));
+    await tester.pump();
+    expect(syncTapped, isTrue);
     _assertNoForbiddenOpsecTerms(tester);
   });
 }
