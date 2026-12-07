@@ -190,14 +190,7 @@ pub fn finalize_outbound_batch(
         stats.attempted += 1;
         match outcome {
             OutboundAttemptResult::Acked => {
-                storage.update_outbound_state(
-                    &item.queue_id,
-                    "acked",
-                    item.attempt_count + 1,
-                    now_unix,
-                    None,
-                    now_unix,
-                )?;
+                storage.purge_acked_outbound(&item.queue_id)?;
                 if let Some(ref msg_id) = item.related_message_id {
                     storage.mark_message_delivered(msg_id, now_unix)?;
                 }

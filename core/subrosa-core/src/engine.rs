@@ -4565,4 +4565,200 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn real_mls_frame_classes_share_expected_buckets() -> Result<()> {
+        let dir = tempdir()?;
+        let ks = Argon2idMasterPasswordProvider::new(
+            SecretString::from("real-frame-sizes-pass-123".to_owned()),
+            Argon2Params::fast_for_tests(),
+        );
+        let ep_a =
+            EndpointHandle::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2.onion")?;
+        let ep_b =
+            EndpointHandle::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.onion")?;
+        let ep_c =
+            EndpointHandle::parse("ccccccccccccccccccccccccccccccccccccccccccccccccccccccc2.onion")?;
+        let ep_inv =
+            EndpointHandle::parse("ddddddddddddddddddddddddddddddddddddddddddddddddddddddd2.onion")?;
+
+        let mut alice = SubrosaEngine::open_or_initialize(
+            &dir.path().join("a.db"),
+            &dir.path().join("a.salt"),
+            &ks,
+            "Alice",
+            "mac-a",
+            &ep_a,
+        )?;
+        let mut bob = SubrosaEngine::open_or_initialize(
+            &dir.path().join("b.db"),
+            &dir.path().join("b.salt"),
+            &ks,
+            "Bob",
+            "mac-b",
+            &ep_b,
+        )?;
+        let mut carol = SubrosaEngine::open_or_initialize(
+            &dir.path().join("c.db"),
+            &dir.path().join("c.salt"),
+            &ks,
+            "Carol",
+            "mac-c",
+            &ep_c,
+        )?;
+
+        let (_, inv_b) = bob.create_compact_one_time_invite(&ep_inv, 3600)?;
+        let (conv_id, _, _) = alice.accept_invite_or_bundle_and_start_chat(&inv_b, None)?;
+        let welcome_1on1 = alice.storage().list_due_outbound(i64::MAX)?[0]
+            .padded_payload
+            .clone();
+        assert_eq!(welcome_1on1.len() % crate::crypto::FRAME_BLOCK_SIZE, 0);
+        // 1:1 InviteAccept carries multiple DeviceCert v2s + MLS Welcome (scales with member certs, >= 64 KB).
+        assert!(
+            welcome_1on1.len() >= 65_536,
+            "unexpected 1:1 welcome size {}",
+            welcome_1on1.len()
+        );
+        let _ = bob.handle_incoming_invite_exchange(&welcome_1on1)?;
+
+        // 1. Ongoing chat traffic classes (short text, 16 KB max text, ReadReceipt,
+        //    TransportKeyUpdate) MUST ALL share {32 KB, 36 KB, 40 KB}.
+        let _ = alice.queue_text_message(&conv_id, "hi")?;
+        let text_short_item = alice
+            .storage()
+            .list_due_outbound(i64::MAX)?
+            .into_iter()
+            .find(|i| i.envelope_kind == "application")
+            .ok_or(SubrosaError::Queue("missing short text"))?;
+        assert!(
+            matches!(
+                text_short_item.padded_payload.len(),
+                32_768 | 36_864 | 40_960
+            ),
+            "short text outside 32-40 KB bucket: {}",
+            text_short_item.padded_payload.len()
+        );
+        let _ = bob.process_incoming_wire_frame(&text_short_item.padded_payload)?;
+
+        // Real ReadReceipt
+        let _ = bob.mark_conversation_read(&conv_id)?;
+        let receipt_item = bob
+            .storage()
+            .list_due_outbound(i64::MAX)?
+            .into_iter()
+            .find(|i| i.envelope_kind == "application")
+            .ok_or(SubrosaError::Queue("missing receipt"))?;
+        assert!(
+            matches!(receipt_item.padded_payload.len(), 32_768 | 36_864 | 40_960),
+            "read receipt outside 32-40 KB bucket: {}",
+            receipt_item.padded_payload.len()
+        );
+
+        // Real max-length 16 KB text
+        let max_body = "x".repeat(MAX_MESSAGE_TEXT_BYTES);
+        let max_msg_id = alice.queue_text_message(&conv_id, &max_body)?;
+        let text_max_item = alice
+            .storage()
+            .list_due_outbound(i64::MAX)?
+            .into_iter()
+            .find(|i| i.related_message_id.as_deref() == Some(max_msg_id.as_str()))
+            .ok_or(SubrosaError::Queue("missing max text"))?;
+        assert!(
+            matches!(
+                text_max_item.padded_payload.len(),
+                32_768 | 36_864 | 40_960
+            ),
+            "16 KB max text outside 32-40 KB bucket: {}",
+            text_max_item.padded_payload.len()
+        );
+
+        // Real TransportKeyUpdate
+        let _ = alice.rotate_outer_transport_keys(&ks)?;
+        let tku_items = alice.storage().list_due_outbound(i64::MAX)?;
+        let tku_item = tku_items
+            .last()
+            .ok_or(SubrosaError::Queue("missing transport key update"))?;
+        assert!(
+            matches!(tku_item.padded_payload.len(), 32_768 | 36_864 | 40_960),
+            "TransportKeyUpdate outside 32-40 KB bucket: {}",
+            tku_item.padded_payload.len()
+        );
+
+        // 2. MLS Self-Update Commit (no member_certs) shares {32 KB, 36 KB, 40 KB}, whereas
+        //    membership-Add Commit (carries newcomer DeviceCert v2) & 3-party Welcome scale cleanly.
+        let (_, inv_b2) = bob.create_compact_one_time_invite(&ep_inv, 3600)?;
+        let (_, inv_c) = carol.create_compact_one_time_invite(&ep_inv, 3600)?;
+        let (grp_id, _) = alice.create_group_from_invites("Testgruppe", &[inv_b2, inv_c])?;
+        let grp_welcomes = alice.storage().list_due_outbound(i64::MAX)?;
+        let grp_welcome = grp_welcomes
+            .iter()
+            .rfind(|i| i.conversation_id == grp_id && i.envelope_kind == "invite_accept")
+            .ok_or(SubrosaError::Queue("missing group invite_accept"))?;
+        assert_eq!(
+            grp_welcome.padded_payload.len() % crate::crypto::FRAME_BLOCK_SIZE,
+            0
+        );
+        assert!(
+            grp_welcome.padded_payload.len() >= 65_536,
+            "unexpected 3-party welcome size {}",
+            grp_welcome.padded_payload.len()
+        );
+
+        let mut dave = SubrosaEngine::open_or_initialize(
+            &dir.path().join("d.db"),
+            &dir.path().join("d.salt"),
+            &ks,
+            "Dave",
+            "mac-d",
+            &ep_inv,
+        )?;
+        let (_, inv_d) = dave.create_compact_one_time_invite(&ep_inv, 3600)?;
+        let _ = alice.add_member_to_group_by_invite(&grp_id, &inv_d)?;
+        let add_items = alice.storage().list_due_outbound(i64::MAX)?;
+        let commit_item = add_items
+            .iter()
+            .find(|i| i.conversation_id == grp_id && i.envelope_kind == "commit")
+            .ok_or(SubrosaError::Queue("missing add commit"))?;
+        // 4-party Add Commit with UpdatePath + newcomer DeviceCert v2 -> {64, 68, 72} KB.
+        assert!(
+            matches!(commit_item.padded_payload.len(), 65_536 | 69_632 | 73_728),
+            "unexpected 4-party Add Commit size: {}",
+            commit_item.padded_payload.len()
+        );
+
+        // Remove Commit on the 4-party group (carries UpdatePath, zero member_certs)
+        // MUST fit in the exact same {32 KB, 36 KB, 40 KB} ongoing-traffic bucket!
+        let grp = alice
+            .storage()
+            .get_conversation(&grp_id)?
+            .ok_or(SubrosaError::Storage("missing grp".into()))?;
+        let provider = SubrosaMlsProvider::new(alice.storage().connection())?;
+        let mut mls_group = MlsService::load_group(&provider, &grp.mls_group_id)?;
+        let signer = alice.load_own_mls_signer(&provider, &mls_group)?;
+        let dave_leaf = mls_group
+            .members()
+            .last()
+            .map(|m| m.index)
+            .ok_or(SubrosaError::Mls("missing member leaf".into()))?;
+        let remove_out =
+            MlsService::remove_members(&provider, &mut mls_group, &signer, &[dave_leaf])?;
+        let remove_env = WireEnvelope::Commit {
+            conversation_id: grp_id,
+            sender_device_id: alice.local_device_id().to_owned(),
+            commit_b64: URL_SAFE_NO_PAD.encode(&remove_out.commit_bytes),
+            member_devices: Vec::new(),
+            member_certs: Vec::new(),
+        };
+        let remove_json = serde_json::to_vec(&remove_env)
+            .map_err(|_| SubrosaError::Serialization("remove commit encode"))?;
+        let remove_sealed = seal_pq_envelope(bob.pq_keys().public_key(), &remove_json)?;
+        assert!(
+            matches!(remove_sealed.len(), 32_768 | 36_864 | 40_960),
+            "4-party Remove Commit (json={}B) outside 32-40 KB bucket: {}",
+            remove_json.len(),
+            remove_sealed.len()
+        );
+        Ok(())
+    }
 }

@@ -26,12 +26,15 @@ use crate::error::{Result, SubrosaError};
 /// Fixed transport block size in bytes (4 KB) to resist packet-size traffic analysis.
 pub const FRAME_BLOCK_SIZE: usize = 4096;
 
-/// Coarse bucket granularity in 4-KB blocks (`4 * 4096 = 16,384 B`) so short texts,
-/// medium texts, read receipts, MLS commits, and 1:1 welcomes share one baseline bucket.
-pub const ENVELOPE_BUCKET_BLOCKS: usize = 4;
+/// Coarse bucket granularity in 4-KB blocks (`8 * 4096 = 32,768 B`) so read receipts,
+/// short and max-length text messages, `TransportKeyUpdate`s, `InviteFetchRequest`s,
+/// and real PQ MLS `Commit` frames (with ~15 KB `UpdatePath` / dual `ML-DSA-87` signatures)
+/// all map into one uniform baseline bucket.
+pub const ENVELOPE_BUCKET_BLOCKS: usize = 8;
 
-/// Maximum random extra 4-KB blocks (`0..=2`) appended per sealed frame so wire sizes
-/// smear across `[16 KB, 20 KB, 24 KB]` (or `[32 KB, 36 KB, 40 KB]` for large group welcomes).
+/// Maximum random extra 4-KB blocks (`0..=2`) appended per sealed frame so baseline wire sizes
+/// smear uniformly across `[32 KB, 36 KB, 40 KB]` (and larger multi-party welcomes across
+/// `[64 KB, 68 KB, 72 KB]`).
 pub const MAX_ENVELOPE_JITTER_BLOCKS: usize = 2;
 
 /// Outer PQ-hybrid wire envelope version (`2` = CNSA 2.0+ AES-256-GCM + HKDF-SHA512).
@@ -358,9 +361,11 @@ fn derive_envelope_aead_key(
 
 /// Seals `plaintext` into a coarse-bucketed + randomized-jitter ML-KEM-1024 + X25519 + AES-256-GCM frame.
 ///
-/// Payloads up to ~14.7 KB (covering read receipts, short/long text messages, MLS commits,
-/// and 1:1 welcomes despite 4.6 KB ML-DSA-87 signatures) all map into the same randomized
-/// `{16 KB, 20 KB, 24 KB}` bucket so block count does not fingerprint message classes.
+/// Payloads up to ~31.1 KB (covering read receipts, short and 16 KB text messages,
+/// `TransportKeyUpdate`s, `InviteFetchRequest`s, and real PQ MLS `Commit`s with `UpdatePath`)
+/// all map into the same randomized `{32 KB, 36 KB, 40 KB}` bucket so block count does not
+/// fingerprint ongoing chat traffic classes. Larger `Welcome` / multi-party handshake frames
+/// map into `{64 KB, 68 KB, 72 KB}` (or higher `32 KB` multiples as group size `n` grows).
 ///
 /// # Errors
 /// Returns [`SubrosaError::Crypto`] or [`SubrosaError::Padding`] if encapsulation or sizing fails.
@@ -679,14 +684,14 @@ mod tests {
         let alice = PqTransportKeypair::from_device_seed(&[0x55u8; 32])?;
         let mut observed_sizes = std::collections::BTreeSet::new();
 
-        // Tiny receipt (~80 B), short text + ML-DSA-87 (~5.5 KB), and 1:1 welcome (~12 KB)
-        // must all map exclusively into {16 KB, 20 KB, 24 KB}.
-        for payload_len in [80usize, 5_600, 12_200] {
+        // Tiny receipt (~80 B), short text + ML-DSA-87 (~6.5 KB), and real PQ Commit (~22 KB)
+        // must all map exclusively into {32 KB, 36 KB, 40 KB}.
+        for payload_len in [80usize, 6_500, 22_500] {
             let payload = vec![0x42u8; payload_len];
             for _ in 0..16 {
                 let wire = seal_pq_envelope(alice.public_key(), &payload)?;
                 assert!(
-                    matches!(wire.len(), 16_384 | 20_480 | 24_576),
+                    matches!(wire.len(), 32_768 | 36_864 | 40_960),
                     "unexpected wire size {} for payload_len {payload_len}",
                     wire.len()
                 );
@@ -699,7 +704,7 @@ mod tests {
 
         // Pre-handshake bucketed padding matches the exact same size set.
         let pre = pad_to_randomized_bucket(b"invite-fetch")?;
-        assert!(matches!(pre.len(), 16_384 | 20_480 | 24_576));
+        assert!(matches!(pre.len(), 32_768 | 36_864 | 40_960));
         assert_eq!(unpad_from_block_size(&pre)?, b"invite-fetch");
         Ok(())
     }

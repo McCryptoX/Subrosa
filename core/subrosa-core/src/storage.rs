@@ -2070,6 +2070,21 @@ impl Storage {
         Ok(())
     }
 
+    /// Removes an acknowledged `outbound_queue` entry immediately so ~32–40 KB padded blobs
+    /// do not accumulate indefinitely inside `SQLCipher`.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on SQL failure.
+    pub fn purge_acked_outbound(&self, queue_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM outbound_queue WHERE queue_id = ?1;",
+                params![queue_id],
+            )
+            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// Persists singleton network transport and proxy configuration.
     ///
     /// # Errors
