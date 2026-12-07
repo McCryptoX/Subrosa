@@ -73,6 +73,8 @@ pub struct ProfileStatusDto {
     pub pending_outbound: u32,
     /// Whether E2EE read receipts (`Gesehen`) are sent and displayed (Signal/Threema symmetry).
     pub read_receipts_enabled: bool,
+    /// Whether the profile locks itself when the screen locks or the device sleeps.
+    pub lock_on_system_lock: bool,
     /// Number of unseen incoming non-system messages across all conversations.
     pub unread_messages: u32,
 }
@@ -1179,6 +1181,7 @@ pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
     if let Some(ref unlocked) = *guard {
         let pending_outbound = unlocked.engine.count_pending_outbound().unwrap_or(0);
         let read_receipts_enabled = unlocked.engine.read_receipts_enabled().unwrap_or(true);
+        let lock_on_system_lock = unlocked.engine.lock_on_system_lock().unwrap_or(false);
         let unread_messages = unlocked.engine.count_unseen_incoming().unwrap_or(0);
         ProfileStatusDto {
             unlocked: true,
@@ -1193,6 +1196,7 @@ pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
             endpoint_ready: unlocked.engine.has_live_endpoint(),
             pending_outbound,
             read_receipts_enabled,
+            lock_on_system_lock,
             unread_messages,
         }
     } else {
@@ -1209,6 +1213,7 @@ pub async fn get_profile_status(data_dir: String) -> ProfileStatusDto {
             endpoint_ready: false,
             pending_outbound: 0,
             read_receipts_enabled: true,
+            lock_on_system_lock: false,
             unread_messages: 0,
         }
     }
@@ -1675,6 +1680,21 @@ pub async fn set_read_receipts_enabled(enabled: bool) -> std::result::Result<(),
     unlocked
         .engine
         .set_read_receipts_enabled(enabled)
+        .map_err(sanitize_user_error)
+}
+
+/// Sets whether the profile locks itself when the screen locks or the device sleeps.
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+pub async fn set_lock_on_system_lock(enabled: bool) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    let unlocked = guard
+        .as_ref()
+        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+    unlocked
+        .engine
+        .set_lock_on_system_lock(enabled)
         .map_err(sanitize_user_error)
 }
 

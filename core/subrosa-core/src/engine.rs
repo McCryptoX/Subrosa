@@ -742,6 +742,24 @@ impl SubrosaEngine {
             .set_read_receipts_enabled(&self.local_account.account_id, enabled)
     }
 
+    /// Whether the profile locks itself on screen lock or sleep.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on query failure.
+    pub fn lock_on_system_lock(&self) -> Result<bool> {
+        self.storage
+            .get_lock_on_system_lock(&self.local_account.account_id)
+    }
+
+    /// Updates whether the profile locks itself on screen lock or sleep.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on update failure.
+    pub fn set_lock_on_system_lock(&self, enabled: bool) -> Result<()> {
+        self.storage
+            .set_lock_on_system_lock(&self.local_account.account_id, enabled)
+    }
+
     /// Counts incoming non-system messages not yet seen locally.
     ///
     /// # Errors
@@ -5101,6 +5119,12 @@ mod tests {
             .get_message(&m1)?
             .ok_or_else(|| SubrosaError::Storage("missing m1".into()))?;
         assert!(a_m1_read.read_at.is_some());
+
+        // Locking on screen lock is opt-in, because a locked profile receives nothing.
+        assert!(!bob.lock_on_system_lock()?);
+        bob.set_lock_on_system_lock(true)?;
+        assert!(bob.lock_on_system_lock()?);
+        assert!(!alice.lock_on_system_lock()?);
 
         // 3. When Bob disables read receipts, viewing msg2 emits 0 outbound frames.
         bob.set_read_receipts_enabled(false)?;

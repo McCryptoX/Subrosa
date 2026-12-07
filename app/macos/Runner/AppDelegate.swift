@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Cocoa
 import FlutterMacOS
 import Network
@@ -17,6 +18,8 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var unreadMenuItem: NSMenuItem?
   private var syncMenuItem: NSMenuItem?
   private var lockMenuItem: NSMenuItem?
+  private var emergencyHotKey: EventHotKeyRef?
+  private var emergencyHotKeyHandler: EventHandlerRef?
 
   private var allowFullQuit = false
   private var animTimer: Timer?
@@ -67,7 +70,68 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       }
     }
     networkPaths.start(queue: DispatchQueue(label: "org.subrosa.app.network-path"))
+    registerEmergencyHotKey()
+    observeSystemLock()
     refreshMenuBarPresentation()
+  }
+
+  // MARK: Emergency lock
+
+  /// Registers the global shortcut Control-Option-Command-L. It works while another
+  /// app is in front and needs no accessibility permission.
+  private func registerEmergencyHotKey() {
+    var eventType = EventTypeSpec(
+      eventClass: OSType(kEventClassKeyboard),
+      eventKind: UInt32(kEventHotKeyPressed)
+    )
+    let selfPointer = Unmanaged.passUnretained(self).toOpaque()
+    InstallEventHandler(
+      GetApplicationEventTarget(),
+      { _, _, userData in
+        guard let userData = userData else { return noErr }
+        let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+        DispatchQueue.main.async { delegate.triggerEmergencyLock() }
+        return noErr
+      },
+      1,
+      &eventType,
+      selfPointer,
+      &emergencyHotKeyHandler
+    )
+    let hotKeyId = EventHotKeyID(signature: OSType(0x5342_524C), id: 1)
+    RegisterEventHotKey(
+      UInt32(kVK_ANSI_L),
+      UInt32(controlKey | optionKey | cmdKey),
+      hotKeyId,
+      GetApplicationEventTarget(),
+      0,
+      &emergencyHotKey
+    )
+  }
+
+  /// Hides the window and forgets the saved password at once, natively, so this
+  /// still works if the Flutter side is busy. Flutter then locks the profile.
+  @objc private func triggerEmergencyLock() {
+    hideMainWindow()
+    deleteAllKeychainPasswords()
+    desktopChannel?.invokeMethod("actionEmergencyLock", arguments: nil)
+  }
+
+  private func observeSystemLock() {
+    DistributedNotificationCenter.default().addObserver(
+      self,
+      selector: #selector(handleSystemLock(_:)),
+      name: NSNotification.Name("com.apple.screenIsLocked"),
+      object: nil
+    )
+    let workspace = NSWorkspace.shared.notificationCenter
+    for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+      workspace.addObserver(self, selector: #selector(handleSystemLock(_:)), name: name, object: nil)
+    }
+  }
+
+  @objc private func handleSystemLock(_ notification: Notification) {
+    desktopChannel?.invokeMethod("systemLocked", arguments: nil)
   }
 
   @objc private func handleWorkspaceDidWake(_ notification: Notification) {
@@ -218,6 +282,15 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     lItem.isEnabled = false
     lockMenuItem = lItem
     menu.addItem(lItem)
+
+    let emergencyItem = NSMenuItem(
+      title: "Notfall-Sperre",
+      action: #selector(triggerEmergencyLock),
+      keyEquivalent: "l"
+    )
+    emergencyItem.keyEquivalentModifierMask = [.control, .option, .command]
+    emergencyItem.target = self
+    menu.addItem(emergencyItem)
 
     menu.addItem(NSMenuItem.separator())
 
@@ -491,6 +564,14 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       return nil
     }
     return str
+  }
+
+  private func deleteAllKeychainPasswords() {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: Self.keychainService,
+    ]
+    SecItemDelete(query as CFDictionary)
   }
 
   private func deleteKeychainPassword(account: String) -> Bool {

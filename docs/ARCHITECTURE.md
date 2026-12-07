@@ -89,7 +89,7 @@ Subrosa/
 
 ---
 
-## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0010`)
+## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0011`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
    - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
@@ -112,6 +112,8 @@ Subrosa/
    - Verhalten bei blockiertem Tor (`off`, `ask`, `auto`) und zuletzt funktionierender Ausweich-Modus.
 8. **`0010_message_tombstones.sql` (Löschen für alle):**
    - Grabsteine für Löschanweisungen, die vor ihrer Nachricht eintreffen. Logik in `engine/deletion.rs`.
+9. **`0011_lock_on_system_lock.sql` (Sperren bei Bildschirmsperre):**
+   - Flag `lock_on_system_lock` auf `local_account`, standardmäßig aus, weil ein gesperrtes Profil nichts empfängt. Die Notfall-Sperre selbst (⌃⌥⌘L, Menüleiste) braucht kein Schema: `AppDelegate.swift` registriert das globale Kürzel per Carbon-`RegisterEventHotKey`, blendet das Fenster aus und löscht die Schlüsselbund-Einträge nativ, bevor Flutter das Profil sperrt.
 
 ---
 

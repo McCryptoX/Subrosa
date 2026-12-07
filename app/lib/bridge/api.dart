@@ -254,6 +254,13 @@ Future<int> markConversationRead({required String conversationId}) => RustLib
 Future<void> setReadReceiptsEnabled({required bool enabled}) =>
     RustLib.instance.api.crateApiSetReadReceiptsEnabled(enabled: enabled);
 
+/// Sets whether the profile locks itself when the screen locks or the device sleeps.
+///
+/// # Errors
+/// Returns an error if locked or storage fails.
+Future<void> setLockOnSystemLock({required bool enabled}) =>
+    RustLib.instance.api.crateApiSetLockOnSystemLock(enabled: enabled);
+
 /// Exports an encrypted, self-contained `*.subrosa-backup` file.
 ///
 /// # Errors
@@ -1082,6 +1089,9 @@ class ProfileStatusDto {
   /// Whether E2EE read receipts (`Gesehen`) are sent and displayed (Signal/Threema symmetry).
   final bool readReceiptsEnabled;
 
+  /// Whether the profile locks itself when the screen locks or the device sleeps.
+  final bool lockOnSystemLock;
+
   /// Number of unseen incoming non-system messages across all conversations.
   final int unreadMessages;
 
@@ -1098,6 +1108,7 @@ class ProfileStatusDto {
     required this.endpointReady,
     required this.pendingOutbound,
     required this.readReceiptsEnabled,
+    required this.lockOnSystemLock,
     required this.unreadMessages,
   });
 
@@ -1115,6 +1126,7 @@ class ProfileStatusDto {
       endpointReady.hashCode ^
       pendingOutbound.hashCode ^
       readReceiptsEnabled.hashCode ^
+      lockOnSystemLock.hashCode ^
       unreadMessages.hashCode;
 
   @override
@@ -1134,6 +1146,7 @@ class ProfileStatusDto {
           endpointReady == other.endpointReady &&
           pendingOutbound == other.pendingOutbound &&
           readReceiptsEnabled == other.readReceiptsEnabled &&
+          lockOnSystemLock == other.lockOnSystemLock &&
           unreadMessages == other.unreadMessages;
 }
 

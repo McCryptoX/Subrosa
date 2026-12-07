@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
 import 'package:mime/mime.dart';
 
 import 'package:material_ui/material_ui.dart';
@@ -70,6 +71,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _sending = false;
   bool _syncing = false;
   bool _windowVisible = true;
+  bool _emergencyLocking = false;
   int _refreshRequest = 0;
   int _appliedRefresh = 0;
   String? _bannerMessage;
@@ -78,6 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _status = widget.initialStatus;
+    HardwareKeyboard.instance.addHandler(_handleEmergencyShortcut);
     _initDesktopIntegration();
     _refreshAll();
     _pollTimer = Timer.periodic(
@@ -99,6 +102,12 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       onOpenConnectionView: _openConnectionMonitor,
       onLockProfile: _lock,
+      onEmergencyLock: _emergencyLock,
+      onSystemLocked: () {
+        if (_status.lockOnSystemLock) {
+          _lock();
+        }
+      },
       onNetworkPathChanged: (bool available) async {
         if (!mounted) {
           return;
@@ -131,6 +140,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    HardwareKeyboard.instance.removeHandler(_handleEmergencyShortcut);
     DesktopShell.clearCallbacks();
     _composerCtrl.dispose();
     _msgScrollCtrl.dispose();
@@ -342,6 +352,7 @@ class _HomeScreenState extends State<HomeScreen> {
       context,
       currentName: _status.displayName ?? '',
       readReceiptsEnabled: _status.readReceiptsEnabled,
+      lockOnSystemLock: _status.lockOnSystemLock,
     );
     if (saved && mounted) {
       await _refreshAll();
@@ -371,6 +382,34 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() => _bannerMessage = e.toString());
       }
     }
+  }
+
+  /// Control-Option-Command-L on macOS (also global, see AppDelegate),
+  /// Control-Alt-Shift-L on Windows and Linux while the window has focus.
+  bool _handleEmergencyShortcut(KeyEvent event) {
+    if (event is! KeyDownEvent || event.logicalKey != LogicalKeyboardKey.keyL) {
+      return false;
+    }
+    final HardwareKeyboard keys = HardwareKeyboard.instance;
+    final bool pressed = Platform.isMacOS
+        ? keys.isControlPressed && keys.isAltPressed && keys.isMetaPressed
+        : keys.isControlPressed && keys.isAltPressed && keys.isShiftPressed;
+    if (!pressed) {
+      return false;
+    }
+    _emergencyLock();
+    return true;
+  }
+
+  /// Locks at once, forgets the saved password and clears the clipboard.
+  Future<void> _emergencyLock() async {
+    if (_emergencyLocking) {
+      return;
+    }
+    _emergencyLocking = true;
+    await Clipboard.setData(const ClipboardData(text: ''));
+    await DesktopShell.deleteKeychainPassword(widget.dataDir);
+    await _lock();
   }
 
   Future<void> _lock() async {

@@ -15,6 +15,8 @@ class DesktopShell {
   static VoidCallback? _onSyncNow;
   static VoidCallback? _onOpenConnectionView;
   static VoidCallback? _onLockProfile;
+  static VoidCallback? _onEmergencyLock;
+  static VoidCallback? _onSystemLocked;
   static Future<void> Function(bool)? _onNetworkPathChanged;
   static ValueChanged<bool>? _onWindowVisibilityChanged;
 
@@ -40,12 +42,16 @@ class DesktopShell {
     VoidCallback? onSyncNow,
     VoidCallback? onOpenConnectionView,
     VoidCallback? onLockProfile,
+    VoidCallback? onEmergencyLock,
+    VoidCallback? onSystemLocked,
     Future<void> Function(bool)? onNetworkPathChanged,
     ValueChanged<bool>? onWindowVisibilityChanged,
   }) {
     _onSyncNow = onSyncNow;
     _onOpenConnectionView = onOpenConnectionView;
     _onLockProfile = onLockProfile;
+    _onEmergencyLock = onEmergencyLock;
+    _onSystemLocked = onSystemLocked;
     _onNetworkPathChanged = onNetworkPathChanged;
     _onWindowVisibilityChanged = onWindowVisibilityChanged;
 
@@ -61,6 +67,10 @@ class DesktopShell {
           _onOpenConnectionView?.call();
         case 'actionLockProfile':
           _onLockProfile?.call();
+        case 'actionEmergencyLock':
+          _onEmergencyLock?.call();
+        case 'systemLocked':
+          _onSystemLocked?.call();
         case 'networkPathChanged':
           await _onNetworkPathChanged?.call(call.arguments == true);
         case 'windowVisibilityChanged':
@@ -76,6 +86,8 @@ class DesktopShell {
     _onSyncNow = null;
     _onOpenConnectionView = null;
     _onLockProfile = null;
+    _onEmergencyLock = null;
+    _onSystemLocked = null;
     _onNetworkPathChanged = null;
     _onWindowVisibilityChanged = null;
   }

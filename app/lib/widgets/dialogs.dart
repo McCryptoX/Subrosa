@@ -1373,12 +1373,14 @@ Future<bool> showDisplayNameDialog(
   BuildContext context, {
   required String currentName,
   bool readReceiptsEnabled = true,
+  bool lockOnSystemLock = false,
 }) async {
   final bool? saved = await showDialog<bool>(
     context: context,
     builder: (BuildContext ctx) => _DisplayNameDialog(
       currentName: currentName,
       readReceiptsEnabled: readReceiptsEnabled,
+      lockOnSystemLock: lockOnSystemLock,
     ),
   );
   return saved ?? false;
@@ -1388,10 +1390,12 @@ class _DisplayNameDialog extends StatefulWidget {
   const _DisplayNameDialog({
     required this.currentName,
     required this.readReceiptsEnabled,
+    required this.lockOnSystemLock,
   });
 
   final String currentName;
   final bool readReceiptsEnabled;
+  final bool lockOnSystemLock;
 
   @override
   State<_DisplayNameDialog> createState() => _DisplayNameDialogState();
@@ -1400,6 +1404,7 @@ class _DisplayNameDialog extends StatefulWidget {
 class _DisplayNameDialogState extends State<_DisplayNameDialog> {
   late TextEditingController _ctrl;
   late bool _readReceipts;
+  late bool _lockOnSystemLock;
   bool _saving = false;
   String? _error;
 
@@ -1408,6 +1413,7 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
     super.initState();
     _ctrl = TextEditingController(text: widget.currentName);
     _readReceipts = widget.readReceiptsEnabled;
+    _lockOnSystemLock = widget.lockOnSystemLock;
   }
 
   @override
@@ -1429,6 +1435,7 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
     try {
       await api.setLocalDisplayName(displayName: name);
       await api.setReadReceiptsEnabled(enabled: _readReceipts);
+      await api.setLockOnSystemLock(enabled: _lockOnSystemLock);
       if (mounted) {
         Navigator.of(context).pop(true);
       }
@@ -1475,6 +1482,28 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
               onChanged: _saving
                   ? null
                   : (bool v) => setState(() => _readReceipts = v),
+            ),
+            if (Platform.isMacOS)
+              SwitchListTile(
+                value: _lockOnSystemLock,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Bei Bildschirmsperre sperren'),
+                subtitle: const Text(
+                  'Sperrt Subrosa, wenn der Bildschirm gesperrt wird oder der Mac schläft. '
+                  'Solange Subrosa gesperrt ist, kommen keine Nachrichten an.',
+                ),
+                onChanged: _saving
+                    ? null
+                    : (bool v) => setState(() => _lockOnSystemLock = v),
+              ),
+            const SizedBox(height: 8),
+            Text(
+              Platform.isMacOS
+                  ? 'Notfall-Sperre: ⌃⌥⌘L, auch wenn Subrosa im Hintergrund ist, oder über die Menüleiste. '
+                      'Sperrt sofort, blendet das Fenster aus, vergisst das gespeicherte Passwort und leert die Zwischenablage.'
+                  : 'Notfall-Sperre: Strg+Alt+Umschalt+L, solange das Fenster aktiv ist. '
+                      'Sperrt sofort und leert die Zwischenablage.',
+              style: Theme.of(context).textTheme.bodySmall,
             ),
             if (_error != null) ...<Widget>[
               const SizedBox(height: 10),

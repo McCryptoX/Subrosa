@@ -67,7 +67,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1865001315;
+  int get rustContentHash => 212964169;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -221,6 +221,8 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<void> crateApiSetLocalDisplayName({required String displayName});
+
+  Future<void> crateApiSetLockOnSystemLock({required bool enabled});
 
   Future<void> crateApiSetReadReceiptsEnabled({required bool enabled});
 
@@ -1530,7 +1532,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiSetReadReceiptsEnabled({required bool enabled}) {
+  Future<void> crateApiSetLockOnSystemLock({required bool enabled}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -1540,6 +1542,37 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             generalizedFrbRustBinding,
             serializer,
             funcId: 41,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSetLockOnSystemLockConstMeta,
+        argValues: [enabled],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSetLockOnSystemLockConstMeta =>
+      const TaskConstMeta(
+        debugName: "set_lock_on_system_lock",
+        argNames: ["enabled"],
+      );
+
+  @override
+  Future<void> crateApiSetReadReceiptsEnabled({required bool enabled}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_bool(enabled, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1569,7 +1602,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1596,7 +1629,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1623,7 +1656,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1661,7 +1694,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 46,
             port: port_,
           );
         },
@@ -2002,8 +2035,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ProfileStatusDto dco_decode_profile_status_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return ProfileStatusDto(
       unlocked: dco_decode_bool(arr[0]),
       profileExists: dco_decode_bool(arr[1]),
@@ -2017,7 +2050,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       endpointReady: dco_decode_bool(arr[9]),
       pendingOutbound: dco_decode_u_32(arr[10]),
       readReceiptsEnabled: dco_decode_bool(arr[11]),
-      unreadMessages: dco_decode_u_32(arr[12]),
+      lockOnSystemLock: dco_decode_bool(arr[12]),
+      unreadMessages: dco_decode_u_32(arr[13]),
     );
   }
 
@@ -2515,6 +2549,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_endpointReady = sse_decode_bool(deserializer);
     var var_pendingOutbound = sse_decode_u_32(deserializer);
     var var_readReceiptsEnabled = sse_decode_bool(deserializer);
+    var var_lockOnSystemLock = sse_decode_bool(deserializer);
     var var_unreadMessages = sse_decode_u_32(deserializer);
     return ProfileStatusDto(
       unlocked: var_unlocked,
@@ -2529,6 +2564,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       endpointReady: var_endpointReady,
       pendingOutbound: var_pendingOutbound,
       readReceiptsEnabled: var_readReceiptsEnabled,
+      lockOnSystemLock: var_lockOnSystemLock,
       unreadMessages: var_unreadMessages,
     );
   }
@@ -2946,6 +2982,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.endpointReady, serializer);
     sse_encode_u_32(self.pendingOutbound, serializer);
     sse_encode_bool(self.readReceiptsEnabled, serializer);
+    sse_encode_bool(self.lockOnSystemLock, serializer);
     sse_encode_u_32(self.unreadMessages, serializer);
   }
 

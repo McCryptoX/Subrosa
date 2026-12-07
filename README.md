@@ -131,6 +131,7 @@ Das AppImage enthält die Flutter-Laufzeit, die native Bibliothek und den Brück
 | **Zweistufige Schlüssel und stille Wiederherstellung** | Hybrider Root-Schlüssel (`Ed25519 + ML-DSA-87`) und `DeviceCert` v3, das auch den MLS-Signaturschlüssel des Geräts bindet. Verschlüsselte `*.subrosa-backup`-Dateien, nach deren Wiederherstellung Kontakte automatisch neu verbunden werden, ohne die Verifikation zu verlieren. |
 | **Robuster Transport** | Eingebettetes Arti `0.49.0`, Wiederaufbau nach Verbindungsabbrüchen hinter CGNAT oder im Mobilfunk, HTTP-CONNECT-Proxy mit Anmeldung, Brücken (`WebTunnel`, `obfs4`, `Snowflake`) und Live-Verbindungsmonitor. |
 | **Automatische Brücken** | Ist das Tor-Netz blockiert, bietet Subrosa den Wechsel auf eingebaute Brücken an (erst Snowflake, dann obfs4) oder wechselt auf Wunsch selbständig. Die zuletzt funktionierende Methode wird beim nächsten Start zuerst versucht. Die eingebauten Brücken stammen aus Tors offiziellem Verteildienst. |
+| **Notfall-Sperre** | Ein Tastenkürzel sperrt sofort, leert die Zwischenablage und vergisst unter macOS das im Schlüsselbund gemerkte Passwort. Unter macOS wirkt ⌃⌥⌘L auch, wenn Subrosa im Hintergrund ist, und blendet das Fenster aus. Unter Windows und Linux wirkt Strg+Alt+Umschalt+L im aktiven Fenster. Optional sperrt sich Subrosa unter macOS bei Bildschirmsperre und Ruhezustand. |
 | **macOS-Integration** | Automatisches Entsperren über den Schlüsselbund, Menüleisten-Symbol mit Ungelesen-Zähler und per CI geprüfte neutrale Benennung in Oberfläche und App-Paket. |
 
 <details>
@@ -239,7 +240,7 @@ Subrosa/
 │   └── build-linux.yml                     # Linux-AppImage (x86_64)
 ├── flutter_rust_bridge.yaml                # Konfiguration der FFI-Codegenerierung
 ├── core/subrosa-core/                      # Kryptographie, MLS, Tor-Transport, Warteschlange, SQLCipher
-│   ├── migrations/0001..0010               # SQLCipher-Schema (Zertifikate, Einladungen, Quittungen, MLS-Schlüssel, Dateien, Löschen)
+│   ├── migrations/0001..0011               # SQLCipher-Schema (Zertifikate, Einladungen, Quittungen, MLS-Schlüssel, Dateien, Löschen, Sperren)
 │   ├── tests/
 │   │   ├── mls_chaos.rs                    # Deterministische MLS-Chaos-, 200-Seed- und Split-Brain-Tests
 │   │   └── tor_e2e.rs                      # Live-Tests über das Tor-Netz (standardmäßig ausgeklammert)

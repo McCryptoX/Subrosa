@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1865001315;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 212964169;
 
 // Section: executor
 
@@ -1544,6 +1544,42 @@ fn wire__crate__api__set_local_display_name_impl(
         },
     )
 }
+fn wire__crate__api__set_lock_on_system_lock_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_lock_on_system_lock",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_enabled = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::set_lock_on_system_lock(api_enabled).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__set_read_receipts_enabled_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2156,6 +2192,7 @@ impl SseDecode for crate::api::ProfileStatusDto {
         let mut var_endpointReady = <bool>::sse_decode(deserializer);
         let mut var_pendingOutbound = <u32>::sse_decode(deserializer);
         let mut var_readReceiptsEnabled = <bool>::sse_decode(deserializer);
+        let mut var_lockOnSystemLock = <bool>::sse_decode(deserializer);
         let mut var_unreadMessages = <u32>::sse_decode(deserializer);
         return crate::api::ProfileStatusDto {
             unlocked: var_unlocked,
@@ -2170,6 +2207,7 @@ impl SseDecode for crate::api::ProfileStatusDto {
             endpoint_ready: var_endpointReady,
             pending_outbound: var_pendingOutbound,
             read_receipts_enabled: var_readReceiptsEnabled,
+            lock_on_system_lock: var_lockOnSystemLock,
             unread_messages: var_unreadMessages,
         };
     }
@@ -2284,11 +2322,12 @@ fn pde_ffi_dispatcher_primary_impl(
         38 => wire__crate__api__set_contact_local_alias_impl(port, ptr, rust_vec_len, data_len),
         39 => wire__crate__api__set_contact_verified_impl(port, ptr, rust_vec_len, data_len),
         40 => wire__crate__api__set_local_display_name_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__set_read_receipts_enabled_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__start_network_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__stop_network_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__unlock_or_create_profile_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__set_lock_on_system_lock_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__set_read_receipts_enabled_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__start_network_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__stop_network_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__unlock_or_create_profile_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2590,6 +2629,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ProfileStatusDto {
             self.endpoint_ready.into_into_dart().into_dart(),
             self.pending_outbound.into_into_dart().into_dart(),
             self.read_receipts_enabled.into_into_dart().into_dart(),
+            self.lock_on_system_lock.into_into_dart().into_dart(),
             self.unread_messages.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2922,6 +2962,7 @@ impl SseEncode for crate::api::ProfileStatusDto {
         <bool>::sse_encode(self.endpoint_ready, serializer);
         <u32>::sse_encode(self.pending_outbound, serializer);
         <bool>::sse_encode(self.read_receipts_enabled, serializer);
+        <bool>::sse_encode(self.lock_on_system_lock, serializer);
         <u32>::sse_encode(self.unread_messages, serializer);
     }
 }

@@ -559,6 +559,11 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         apply_sql_migration(&tx, 10, include_str!("../migrations/0010_message_tombstones.sql"), false)?;
         tx.commit()?;
     }
+    if !is_migration_applied(conn, 11)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 11, include_str!("../migrations/0011_lock_on_system_lock.sql"), false)?;
+        tx.commit()?;
+    }
     conn.execute(
         "DELETE FROM message_tombstones WHERE created_at < ?1",
         [current_unix_ts() - crate::engine::TOMBSTONE_TTL_SECS],
@@ -1817,6 +1822,37 @@ impl Storage {
             .execute(
                 "UPDATE local_account SET read_receipts_enabled = ?2 WHERE account_id = ?1;",
                 params![account_id, flag],
+            )
+            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reads whether the profile locks itself on screen lock or sleep.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on SQL failure.
+    pub fn get_lock_on_system_lock(&self, account_id: &str) -> Result<bool> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT lock_on_system_lock FROM local_account WHERE account_id = ?1;",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
+        Ok(val.is_some_and(|v| v != 0))
+    }
+
+    /// Persists whether the profile locks itself on screen lock or sleep.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] on SQL failure.
+    pub fn set_lock_on_system_lock(&self, account_id: &str, enabled: bool) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE local_account SET lock_on_system_lock = ?2 WHERE account_id = ?1;",
+                params![account_id, i64::from(enabled)],
             )
             .map_err(|e| SubrosaError::Storage(e.to_string()))?;
         Ok(())
