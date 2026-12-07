@@ -15,7 +15,9 @@ use ml_kem::{
     Decapsulate, Encapsulate, EncapsulationKey, FromSeed, KeyExport, MlKem1024, Seed as MlKemSeed,
     TryKeyInit,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
+use serde::Serialize;
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -26,19 +28,71 @@ use crate::error::{Result, SubrosaError};
 /// Fixed transport block size in bytes (4 KB) to resist packet-size traffic analysis.
 pub const FRAME_BLOCK_SIZE: usize = 4096;
 
-/// Coarse bucket granularity in 4-KB blocks (`8 * 4096 = 32,768 B`) so read receipts,
+/// Coarse bucket granularity in 4-KB blocks (`10 * 4096 = 40,960 B`) so read receipts,
 /// short and max-length text messages, `TransportKeyUpdate`s, `InviteFetchRequest`s,
 /// and real PQ MLS `Commit` frames (with ~15 KB `UpdatePath` / dual `ML-DSA-87` signatures)
 /// all map into one uniform baseline bucket.
-pub const ENVELOPE_BUCKET_BLOCKS: usize = 8;
+pub const ENVELOPE_BUCKET_BLOCKS: usize = 10;
 
 /// Maximum random extra 4-KB blocks (`0..=2`) appended per sealed frame so baseline wire sizes
-/// smear uniformly across `[32 KB, 36 KB, 40 KB]` (and larger multi-party welcomes across
-/// `[64 KB, 68 KB, 72 KB]`).
+/// smear uniformly across `[40 KiB, 44 KiB, 48 KiB]` (and larger multi-party welcomes across
+/// `[80 KiB, 84 KiB, 88 KiB]`).
 pub const MAX_ENVELOPE_JITTER_BLOCKS: usize = 2;
 
-/// Outer PQ-hybrid wire envelope version (`2` = CNSA 2.0+ AES-256-GCM + HKDF-SHA512).
-pub const ENVELOPE_VERSION: u8 = 2;
+/// Outer PQ-hybrid wire version. Version 3 carries binary MessagePack payloads.
+pub const ENVELOPE_VERSION: u8 = 3;
+
+pub(crate) fn encode_wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    rmp_serde::to_vec_named(value).map_err(|_| SubrosaError::Serialization("wire payload encode"))
+}
+
+pub(crate) fn decode_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    let value = T::deserialize(&mut decoder)
+        .map_err(|_| SubrosaError::Serialization("wire payload decode"))?;
+    if decoder.position() != bytes.len() as u64 {
+        return Err(SubrosaError::Serialization("trailing wire payload bytes"));
+    }
+    Ok(value)
+}
+
+/// Retains the JSON representation used by local records while encoding byte fields as
+/// MessagePack binary on the wire.
+pub(crate) mod wire_bytes {
+    use serde::{Deserializer, Serializer, de::Visitor};
+
+    use super::*;
+
+    pub fn serialize<S: Serializer>(value: &str, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return serializer.serialize_str(value);
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+        struct Base64OrBytes;
+
+        impl Visitor<'_> for Base64OrBytes {
+            type Value = String;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Base64 URL string or a binary field")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<String, E> {
+                Ok(value.to_owned())
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> std::result::Result<String, E> {
+                Ok(URL_SAFE_NO_PAD.encode(value))
+            }
+        }
+
+        deserializer.deserialize_any(Base64OrBytes)
+    }
+}
 
 /// Prefix tag marking an outbound queue entry stored inside encrypted `SQLCipher` for
 /// just-in-time (JIT) sealing to the peer's latest `PqTransportPublicKey` on transmission.
@@ -130,7 +184,7 @@ pub fn compute_bucketed_block_count(min_total: usize, jitter_blocks: usize) -> R
         .ok_or(SubrosaError::Padding("jitter block count overflow"))
 }
 
-/// Pads `payload` into a coarse 16-KB-bucketed + random-jittered (`+0..=2` x 4-KB) frame
+/// Pads `payload` into a coarse 40-KiB-bucketed + random-jittered (`+0..=2` x 4-KB) frame
 /// compatible with [`unpad_from_block_size`].
 ///
 /// Used for pre-handshake frames (such as `InviteFetchRequest`) so their wire size matches
@@ -368,9 +422,9 @@ fn derive_envelope_aead_key(
 ///
 /// Payloads up to ~31.1 KB (covering read receipts, short and 16 KB text messages,
 /// `TransportKeyUpdate`s, `InviteFetchRequest`s, and real PQ MLS `Commit`s with `UpdatePath`)
-/// all map into the same randomized `{32 KB, 36 KB, 40 KB}` bucket so block count does not
+/// all map into the same randomized `{40 KiB, 44 KiB, 48 KiB}` bucket so block count does not
 /// fingerprint ongoing chat traffic classes. Larger `Welcome` / multi-party handshake frames
-/// map into `{64 KB, 68 KB, 72 KB}` (or higher `32 KB` multiples as group size `n` grows).
+/// map into `{80 KiB, 84 KiB, 88 KiB}` (or higher `40 KiB` multiples as group size `n` grows).
 ///
 /// # Errors
 /// Returns [`SubrosaError::Crypto`] or [`SubrosaError::Padding`] if encapsulation or sizing fails.
@@ -720,13 +774,13 @@ mod tests {
         let mut observed_sizes = std::collections::BTreeSet::new();
 
         // Tiny receipt (~80 B), short text + ML-DSA-87 (~6.5 KB), and real PQ Commit (~22 KB)
-        // must all map exclusively into {32 KB, 36 KB, 40 KB}.
+        // must all map exclusively into {40 KiB, 44 KiB, 48 KiB}.
         for payload_len in [80usize, 6_500, 22_500] {
             let payload = vec![0x42u8; payload_len];
             for _ in 0..16 {
                 let wire = seal_pq_envelope(alice.public_key(), &payload)?;
                 assert!(
-                    matches!(wire.len(), 32_768 | 36_864 | 40_960),
+                    matches!(wire.len(), 40_960 | 45_056 | 49_152),
                     "unexpected wire size {} for payload_len {payload_len}",
                     wire.len()
                 );
@@ -739,7 +793,7 @@ mod tests {
 
         // Pre-handshake bucketed padding matches the exact same size set.
         let pre = pad_to_randomized_bucket(b"invite-fetch")?;
-        assert!(matches!(pre.len(), 32_768 | 36_864 | 40_960));
+        assert!(matches!(pre.len(), 40_960 | 45_056 | 49_152));
         assert_eq!(unpad_from_block_size(&pre)?, b"invite-fetch");
         Ok(())
     }

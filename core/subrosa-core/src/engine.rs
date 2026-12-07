@@ -20,9 +20,9 @@ use crate::{
         BackupKdfParams, BackupPayload, open_backup_container, seal_backup_container,
     },
     crypto::{
-        DeviceSigningKey, PqTransportKeypair, PqTransportPublicKey, compute_verification_code,
+        DeviceSigningKey, PqTransportKeypair, PqTransportPublicKey, compute_verification_code, decode_wire, encode_wire,
         pack_jit_outbound_payload, pad_to_randomized_bucket, seal_pq_envelope,
-        try_unpack_jit_outbound_payload, unpad_from_block_size,
+        unpad_from_block_size,
     },
     error::{Result, SubrosaError},
     identity::{
@@ -35,7 +35,7 @@ use crate::{
         wrap_secret_bytes,
     },
     mls::{ForkStatus, MlsService, ProcessedMlsEvent, SUBROSA_CIPHERSUITE, SubrosaMlsProvider, detect_fork},
-    queue::{FrameSender, QueueBatchStats, process_due_queue_items},
+    queue::{FrameSender, QueueBatchStats, prepare_payload, process_due_queue_items},
     storage::{
         ContactDeviceRecord, ContactRecord, ConversationMemberRecord, ConversationRecord,
         LocalAccountRecord, LocalDeviceRecord, MessageRecord, NetworkSettingsRecord,
@@ -61,10 +61,13 @@ pub struct SenderDeviceCard {
     /// Human-readable display name.
     pub display_name: String,
     /// Ed25519 device verifying key (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub signing_pubkey_ed25519_b64: String,
     /// X25519 transport public key (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_x25519_b64: String,
     /// ML-KEM-1024 encapsulation key (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_mlkem1024_b64: String,
     /// Sender v3 `.onion` endpoint handle.
     pub endpoint_handle: String,
@@ -80,14 +83,18 @@ pub struct ContactBundle {
     /// Display name.
     pub display_name: String,
     /// Ed25519 device verifying key (32 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub signing_pubkey_ed25519_b64: String,
     /// X25519 transport public key (32 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_x25519_b64: String,
     /// ML-KEM-1024 encapsulation key (1568 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_mlkem1024_b64: String,
     /// Validated v3 `.onion` endpoint handle.
     pub endpoint_handle: String,
     /// Fresh serialized MLS `KeyPackage` (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub mls_key_package_b64: String,
     /// Root Ed25519 verifying key (32 bytes, base64url).
     #[serde(default)]
@@ -145,10 +152,12 @@ pub enum WireEnvelope {
         /// Envelope version.
         version: u16,
         /// One-time 256-bit secret matching the recipient's `one_time_invites` record.
+        #[serde(with = "crate::crypto::wire_bytes")]
         invite_secret_b64: String,
         /// Application conversation UUID.
         conversation_id: String,
         /// MLS group ID (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         mls_group_id_b64: String,
         /// UI presentation hint (`direct` or `group`).
         ui_kind: String,
@@ -166,6 +175,7 @@ pub enum WireEnvelope {
         #[serde(default)]
         member_certs: Vec<MemberCertEntry>,
         /// Serialized MLS Welcome bytes (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         welcome_b64: String,
     },
     /// Initial or silent-resync MLS Welcome adding a device to a conversation group.
@@ -173,6 +183,7 @@ pub enum WireEnvelope {
         /// Application conversation UUID.
         conversation_id: String,
         /// MLS group ID (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         mls_group_id_b64: String,
         /// UI presentation hint (`direct` or `group`).
         ui_kind: String,
@@ -188,6 +199,7 @@ pub enum WireEnvelope {
         #[serde(default)]
         member_certs: Vec<MemberCertEntry>,
         /// Serialized MLS Welcome bytes (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         welcome_b64: String,
         /// Sender public device card (for legacy bundle flow).
         #[serde(default)]
@@ -206,6 +218,7 @@ pub enum WireEnvelope {
         /// Sender device ID.
         sender_device_id: String,
         /// Serialized MLS Commit bytes (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         commit_b64: String,
         /// Newly added `(account_id, device_id)` pairs included in this Commit.
         #[serde(default)]
@@ -235,8 +248,10 @@ pub enum WireEnvelope {
         #[serde(default)]
         mls_epoch: Option<u64>,
         /// Sender's current epoch authenticator (for fork detection).
+        #[serde(with = "crate::crypto::wire_bytes")]
         epoch_authenticator_b64: String,
         /// Serialized MLS `PrivateMessage` ciphertext (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         mls_ciphertext_b64: String,
     },
     /// Authenticated live rotation of the sender's outer `ML-KEM-1024 + X25519` transport keys.
@@ -257,6 +272,7 @@ pub enum WireEnvelope {
         /// Reader device ID.
         sender_device_id: String,
         /// Serialized MLS `PrivateMessage` ciphertext carrying `ReadReceiptPayload` (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         mls_ciphertext_b64: String,
     },
     /// Authenticated silent re-sync sent after restoring from an encrypted backup.
@@ -268,6 +284,7 @@ pub enum WireEnvelope {
         /// Newly signed `DeviceCert` with `sequence_number > prior`.
         device_cert: DeviceCert,
         /// Fresh single-use MLS `KeyPackage` (base64url).
+        #[serde(with = "crate::crypto::wire_bytes")]
         fresh_key_package_b64: String,
         /// Known conversation UUIDs shared with the recipient.
         conversation_ids: Vec<String>,
@@ -765,8 +782,7 @@ impl SubrosaEngine {
             sender_device_id: self.local_device.device_id.clone(),
             mls_ciphertext_b64: URL_SAFE_NO_PAD.encode(mls_ct),
         };
-        let envelope_json = serde_json::to_vec(&envelope)
-            .map_err(|_| SubrosaError::Serialization("read receipt envelope encode"))?;
+        let envelope_wire = encode_wire(&envelope)?;
 
         let mut target_devices = BTreeSet::new();
         for m in self.storage.list_active_members(conversation_id)? {
@@ -781,7 +797,7 @@ impl SubrosaEngine {
             if peer_dev.status != "active" {
                 continue;
             }
-            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
+            let padded_frame = pack_jit_outbound_payload(&envelope_wire)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -1068,19 +1084,14 @@ impl SubrosaEngine {
     /// # Errors
     /// Returns [`SubrosaError`] if the peer device is missing, revoked, or encryption fails.
     pub fn seal_outbound_item_payload(&self, item: &OutboundQueueItem) -> Result<Vec<u8>> {
-        if let Some(envelope_json) = try_unpack_jit_outbound_payload(&item.padded_payload)? {
-            let peer_dev = self
-                .storage
-                .get_contact_device(&item.target_device_id)?
-                .ok_or_else(|| SubrosaError::Storage("missing peer device record".into()))?;
-            if peer_dev.status != "active" {
-                return Err(SubrosaError::Storage("target device revoked".into()));
-            }
-            let recipient_pk = pq_pk_from_device(&peer_dev)?;
-            seal_pq_envelope(&recipient_pk, &envelope_json)
-        } else {
-            Ok(item.padded_payload.clone())
+        let peer_dev = self
+            .storage
+            .get_contact_device(&item.target_device_id)?
+            .ok_or_else(|| SubrosaError::Storage("missing peer device record".into()))?;
+        if peer_dev.status != "active" {
+            return Err(SubrosaError::Storage("target device revoked".into()));
         }
+        prepare_payload(&peer_dev, &item.padded_payload).map_err(SubrosaError::Queue)
     }
 
     /// Rotates this device's outer `ML-KEM-1024 + X25519` transport keypair, signs a higher-sequence
@@ -1159,8 +1170,7 @@ impl SubrosaEngine {
             sender_account_id: self.local_account.account_id.clone(),
             device_cert: new_cert,
         };
-        let update_json = serde_json::to_vec(&update_env)
-            .map_err(|_| SubrosaError::Serialization("transport key update encode"))?;
+        let update_wire = encode_wire(&update_env)?;
 
         let mut notified_devices = BTreeSet::new();
         for conv in self.storage.list_conversations()? {
@@ -1176,7 +1186,7 @@ impl SubrosaEngine {
                 if peer_dev.status != "active" {
                     continue;
                 }
-                let padded_frame = pack_jit_outbound_payload(&update_json)?;
+                let padded_frame = pack_jit_outbound_payload(&update_wire)?;
                 self.storage.enqueue_outbound(&OutboundQueueItem {
                     queue_id: format!("q-{}", Uuid::new_v4()),
                     conversation_id: conv.conversation_id.clone(),
@@ -1296,9 +1306,8 @@ impl SubrosaEngine {
             reply_mlkem1024_ek_b64: URL_SAFE_NO_PAD.encode(&ephemeral_pq.public_key().mlkem1024_ek),
             reply_x25519_pk_b64: URL_SAFE_NO_PAD.encode(ephemeral_pq.public_key().x25519_pk),
         };
-        let req_json = serde_json::to_vec(&req)
-            .map_err(|_| SubrosaError::Serialization("invite fetch encode failed"))?;
-        let padded = pad_to_randomized_bucket(&req_json)?;
+        let req_wire = encode_wire(&req)?;
+        let padded = pad_to_randomized_bucket(&req_wire)?;
         Ok((compact, endpoint, ephemeral_pq, padded))
     }
 
@@ -1313,10 +1322,10 @@ impl SubrosaEngine {
         ephemeral_pq: &PqTransportKeypair,
         response_frame: &[u8],
     ) -> Result<String> {
-        let mut bundle_json = ephemeral_pq.open_envelope(response_frame)?;
-        let full: OneTimeInviteToken = serde_json::from_slice(&bundle_json)
-            .map_err(|_| SubrosaError::Serialization("invalid fetched invite bundle"))?;
-        bundle_json.zeroize();
+        let mut bundle_wire = ephemeral_pq.open_envelope(response_frame)?;
+        let full = decode_wire(&bundle_wire);
+        bundle_wire.zeroize();
+        let full: OneTimeInviteToken = full?;
 
         if full.version != 1
             || full.invite_endpoint != compact.ep
@@ -1346,7 +1355,7 @@ impl SubrosaEngine {
         let Ok(mut unpadded) = unpad_from_block_size(frame) else {
             return Ok(InviteStreamReply::SilentDrop);
         };
-        let Ok(req) = serde_json::from_slice::<InviteFetchRequest>(&unpadded) else {
+        let Ok(req) = decode_wire::<InviteFetchRequest>(&unpadded) else {
             unpadded.zeroize();
             return Ok(InviteStreamReply::SilentDrop);
         };
@@ -1402,15 +1411,15 @@ impl SubrosaEngine {
             expires_at: record.expires_at,
             device_cert,
         };
-        let Ok(mut bundle_json) = serde_json::to_vec(&full_bundle) else {
+        let Ok(mut bundle_wire) = encode_wire(&full_bundle) else {
             return Ok(InviteStreamReply::SilentDrop);
         };
         let requester_pq_key = PqTransportPublicKey {
             mlkem1024_ek: reply_ek,
             x25519_pk: reply_x,
         };
-        let sealed = seal_pq_envelope(&requester_pq_key, &bundle_json);
-        bundle_json.zeroize();
+        let sealed = seal_pq_envelope(&requester_pq_key, &bundle_wire);
+        bundle_wire.zeroize();
         match sealed {
             Ok(payload) => Ok(InviteStreamReply::Payload(payload)),
             Err(_) => Ok(InviteStreamReply::SilentDrop),
@@ -1425,14 +1434,14 @@ impl SubrosaEngine {
     /// # Errors
     /// Returns [`SubrosaError`] only on unexpected internal storage failure.
     pub fn process_incoming_invite_frame(&self, frame: &[u8]) -> Result<bool> {
-        let Ok(mut plaintext_json) = self.open_outer_envelope(frame) else {
+        let Ok(mut plaintext_wire) = self.open_outer_envelope(frame) else {
             return Ok(false);
         };
-        let Ok(envelope) = serde_json::from_slice::<WireEnvelope>(&plaintext_json) else {
-            plaintext_json.zeroize();
+        let Ok(envelope) = decode_wire::<WireEnvelope>(&plaintext_wire) else {
+            plaintext_wire.zeroize();
             return Ok(false);
         };
-        plaintext_json.zeroize();
+        plaintext_wire.zeroize();
 
         let WireEnvelope::InviteAccept {
             invite_secret_b64,
@@ -1560,19 +1569,6 @@ impl SubrosaEngine {
             &peers,
             now,
         )?;
-        let member_certs = vec![
-            MemberCertEntry {
-                account_id: self.local_account.account_id.clone(),
-                display_name: self.local_account.display_name.clone(),
-                device_cert: my_cert.clone(),
-            },
-            MemberCertEntry {
-                account_id: decoded.invite.account_id.clone(),
-                display_name: peer_name.clone(),
-                device_cert: decoded.invite.device_cert.clone(),
-            },
-        ];
-
         self.enqueue_invite_accept_for_peer(
             &decoded,
             &conversation_id,
@@ -1581,7 +1577,7 @@ impl SubrosaEngine {
             None,
             &my_cert,
             all_members,
-            member_certs,
+            Vec::new(),
             &add_out.welcome_bytes,
             now,
         )?;
@@ -1814,13 +1810,12 @@ impl SubrosaEngine {
             member_devices: vec![added_device],
             member_certs: vec![added_cert],
         };
-        let commit_json = serde_json::to_vec(&commit_env)
-            .map_err(|_| SubrosaError::Serialization("commit encode"))?;
+        let commit_wire = encode_wire(&commit_env)?;
         for dev_id in target_devices {
             if let Some(peer_dev) = self.storage.get_contact_device(dev_id)?
                 && peer_dev.status == "active"
             {
-                let padded_frame = pack_jit_outbound_payload(&commit_json)?;
+                let padded_frame = pack_jit_outbound_payload(&commit_wire)?;
                 self.storage.enqueue_outbound(&OutboundQueueItem {
                     queue_id: format!("q-{}", Uuid::new_v4()),
                     conversation_id: conversation_id.to_owned(),
@@ -1962,11 +1957,16 @@ impl SubrosaEngine {
             sender_display_name: self.local_account.display_name.clone(),
             sender_device_cert: my_cert.clone(),
             member_devices,
-            member_certs,
+            member_certs: member_certs
+                .into_iter()
+                .filter(|member| {
+                    member.device_cert.device_id != self.local_device.device_id
+                        && member.device_cert.device_id != decoded.invite.device_cert.device_id
+                })
+                .collect(),
             welcome_b64: URL_SAFE_NO_PAD.encode(welcome_bytes),
         };
-        let json = serde_json::to_vec(&envelope)
-            .map_err(|_| SubrosaError::Serialization("invite_accept encode"))?;
+        let json = encode_wire(&envelope)?;
 
         let hop_rec = self
             .storage
@@ -2359,8 +2359,7 @@ impl SubrosaEngine {
                 fresh_key_package_b64: fresh_kp_b64.clone(),
                 conversation_ids: conv_ids,
             };
-            let json = serde_json::to_vec(&reconnect)
-                .map_err(|_| SubrosaError::Serialization("reconnect encode"))?;
+            let json = encode_wire(&reconnect)?;
             let padded_frame = pack_jit_outbound_payload(&json)?;
             storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
@@ -2643,8 +2642,7 @@ impl SubrosaEngine {
             sender_device_cert: sender_cert,
             is_resync,
         };
-        let envelope_json = serde_json::to_vec(&envelope)
-            .map_err(|_| SubrosaError::Serialization("welcome envelope encode"))?;
+        let envelope_wire = encode_wire(&envelope)?;
 
         for (_, dev_id, _) in peers {
             let Some(peer_dev) = self.storage.get_contact_device(dev_id)? else {
@@ -2653,7 +2651,7 @@ impl SubrosaEngine {
             if peer_dev.status != "active" {
                 continue;
             }
-            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
+            let padded_frame = pack_jit_outbound_payload(&envelope_wire)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -2783,8 +2781,7 @@ impl SubrosaEngine {
                 .encode(group.epoch_authenticator().as_slice()),
             mls_ciphertext_b64: URL_SAFE_NO_PAD.encode(mls_ct),
         };
-        let envelope_json = serde_json::to_vec(&envelope)
-            .map_err(|_| SubrosaError::Serialization("text envelope encode"))?;
+        let envelope_wire = encode_wire(&envelope)?;
 
         let members = self.storage.list_active_members(conversation_id)?;
         let mut target_devices = BTreeSet::new();
@@ -2801,7 +2798,7 @@ impl SubrosaEngine {
             if peer_dev.status != "active" {
                 continue;
             }
-            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
+            let padded_frame = pack_jit_outbound_payload(&envelope_wire)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -2845,10 +2842,10 @@ impl SubrosaEngine {
     /// Returns [`SubrosaError`] on envelope tampering, invalid MLS state, or SQL failure.
     #[allow(clippy::too_many_lines)]
     pub fn process_incoming_wire_frame(&self, frame: &[u8]) -> Result<InboundAction> {
-        let mut plaintext_json = self.open_outer_envelope(frame)?;
-        let envelope: WireEnvelope = serde_json::from_slice(&plaintext_json)
-            .map_err(|_| SubrosaError::Serialization("wire envelope decode"))?;
-        plaintext_json.zeroize();
+        let mut plaintext_wire = self.open_outer_envelope(frame)?;
+        let envelope = decode_wire(&plaintext_wire);
+        plaintext_wire.zeroize();
+        let envelope: WireEnvelope = envelope?;
 
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let now = current_unix_ts();
@@ -4713,13 +4710,16 @@ mod tests {
             .padded_payload
             .clone();
         assert_eq!(welcome_1on1.len() % crate::crypto::FRAME_BLOCK_SIZE, 0);
-        // 1:1 InviteAccept carries multiple DeviceCert v2s + MLS Welcome (scales with member certs, >= 64 KB).
+        let wire_plaintext = bob.open_outer_envelope(&welcome_1on1)?;
+        let decoded: WireEnvelope = decode_wire(&wire_plaintext)?;
+        assert!(matches!(decoded, WireEnvelope::InviteAccept { member_certs, .. } if member_certs.is_empty()));
         assert!(
-            welcome_1on1.len() >= 65_536,
-            "unexpected 1:1 welcome size {}",
-            welcome_1on1.len()
+            matches!(welcome_1on1.len(), 40_960 | 45_056 | 49_152),
+            "1:1 invite acceptance: padded={}, wire={}",
+            welcome_1on1.len(),
+            wire_plaintext.len(),
         );
-        let _ = bob.handle_incoming_invite_exchange(&welcome_1on1)?;
+        assert_eq!(bob.handle_incoming_invite_exchange(&welcome_1on1)?, InviteStreamReply::Ack);
 
         // 1. Short text, max-length 16 KB text, ReadReceipt, TransportKeyUpdate, and
         //    real 3-party Add Commit with UpdatePath MUST ALL be measured after JIT sealing.
@@ -4732,8 +4732,8 @@ mod tests {
             .ok_or(SubrosaError::Queue("missing short text"))?;
         let text_short_sealed = alice.seal_outbound_item_payload(&text_short_item)?;
         assert!(
-            matches!(text_short_sealed.len(), 32_768 | 36_864 | 40_960),
-            "short text outside 32-40 KB bucket: {}",
+            matches!(text_short_sealed.len(), 40_960 | 45_056 | 49_152),
+            "short text outside 40–48 KiB bucket: {}",
             text_short_sealed.len()
         );
         let _ = bob.process_incoming_wire_frame(&text_short_sealed)?;
@@ -4748,8 +4748,8 @@ mod tests {
             .ok_or(SubrosaError::Queue("missing receipt"))?;
         let receipt_sealed = bob.seal_outbound_item_payload(&receipt_item)?;
         assert!(
-            matches!(receipt_sealed.len(), 32_768 | 36_864 | 40_960),
-            "read receipt outside 32-40 KB bucket: {}",
+            matches!(receipt_sealed.len(), 40_960 | 45_056 | 49_152),
+            "read receipt outside 40–48 KiB bucket: {}",
             receipt_sealed.len()
         );
 
@@ -4764,8 +4764,8 @@ mod tests {
             .ok_or(SubrosaError::Queue("missing max text"))?;
         let text_max_sealed = alice.seal_outbound_item_payload(&text_max_item)?;
         assert!(
-            matches!(text_max_sealed.len(), 32_768 | 36_864 | 40_960),
-            "16 KB max text outside 32-40 KB bucket: {}",
+            matches!(text_max_sealed.len(), 40_960 | 45_056 | 49_152),
+            "16 KB max text outside 40–48 KiB bucket: {}",
             text_max_sealed.len()
         );
 
@@ -4777,12 +4777,12 @@ mod tests {
             .ok_or(SubrosaError::Queue("missing transport key update"))?;
         let tku_sealed = alice.seal_outbound_item_payload(tku_item)?;
         assert!(
-            matches!(tku_sealed.len(), 32_768 | 36_864 | 40_960),
-            "TransportKeyUpdate outside 32-40 KB bucket: {}",
+            matches!(tku_sealed.len(), 40_960 | 45_056 | 49_152),
+            "TransportKeyUpdate outside 40–48 KiB bucket: {}",
             tku_sealed.len()
         );
 
-        // 2. MLS Remove Commit (no member_certs) shares {32 KB, 36 KB, 40 KB}, whereas
+        // 2. MLS Remove Commit (no member_certs) shares {40 KiB, 44 KiB, 48 KiB}, whereas
         //    membership-Add Commit (carries newcomer DeviceCert v2) & 3-party Welcome scale cleanly.
         let (_, inv_b2) = bob.create_compact_one_time_invite(&ep_inv, 3600)?;
         let (_, inv_c) = carol.create_compact_one_time_invite(&ep_inv, 3600)?;
@@ -4797,7 +4797,7 @@ mod tests {
             0
         );
         assert!(
-            grp_welcome.padded_payload.len() >= 65_536,
+            matches!(grp_welcome.padded_payload.len(), 81_920 | 86_016 | 90_112),
             "unexpected 3-party welcome size {}",
             grp_welcome.padded_payload.len()
         );
@@ -4818,15 +4818,15 @@ mod tests {
             .find(|i| i.conversation_id == grp_id && i.envelope_kind == "commit")
             .ok_or(SubrosaError::Queue("missing add commit"))?;
         let commit_sealed = alice.seal_outbound_item_payload(commit_item)?;
-        // 4-party Add Commit with UpdatePath + newcomer DeviceCert v2 -> {64, 68, 72} KB.
+        // This Add Commit includes the newcomer certificate and a full MLS update path.
         assert!(
-            matches!(commit_sealed.len(), 65_536 | 69_632 | 73_728),
+            matches!(commit_sealed.len(), 81_920 | 86_016 | 90_112),
             "unexpected 4-party Add Commit size: {}",
             commit_sealed.len()
         );
 
         // Remove Commit on the 4-party group (carries UpdatePath, zero member_certs)
-        // MUST fit in the exact same {32 KB, 36 KB, 40 KB} ongoing-traffic bucket!
+        // MUST fit in the exact same {40 KiB, 44 KiB, 48 KiB} ongoing-traffic bucket!
         let grp = alice
             .storage()
             .get_conversation(&grp_id)?
@@ -4848,13 +4848,12 @@ mod tests {
             member_devices: Vec::new(),
             member_certs: Vec::new(),
         };
-        let remove_json = serde_json::to_vec(&remove_env)
-            .map_err(|_| SubrosaError::Serialization("remove commit encode"))?;
-        let remove_sealed = seal_pq_envelope(bob.pq_keys().public_key(), &remove_json)?;
+        let remove_wire = encode_wire(&remove_env)?;
+        let remove_sealed = seal_pq_envelope(bob.pq_keys().public_key(), &remove_wire)?;
         assert!(
-            matches!(remove_sealed.len(), 32_768 | 36_864 | 40_960),
-            "4-party Remove Commit (json={}B) outside 32-40 KB bucket: {}",
-            remove_json.len(),
+            matches!(remove_sealed.len(), 40_960 | 45_056 | 49_152),
+            "4-party Remove Commit (wire={}B) outside 40–48 KiB bucket: {}",
+            remove_wire.len(),
             remove_sealed.len()
         );
         Ok(())
@@ -4897,8 +4896,7 @@ mod tests {
             sender_account_id: alice.local_account_id().to_owned(),
             device_cert: stale_cert,
         };
-        let stale_bytes = serde_json::to_vec(&stale_env)
-            .map_err(|_| SubrosaError::Serialization("stale cert env"))?;
+        let stale_bytes = encode_wire(&stale_env)?;
         let stale_frame = seal_pq_envelope(bob.pq_keys().public_key(), &stale_bytes)?;
         assert!(matches!(
             bob.process_incoming_wire_frame(&stale_frame)?,

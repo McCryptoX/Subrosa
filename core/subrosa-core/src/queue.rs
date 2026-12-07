@@ -7,10 +7,11 @@ use tracing::warn;
 
 use crate::{
     crypto::{
-        PqTransportPublicKey, X25519_PK_LEN, seal_pq_envelope, try_unpack_jit_outbound_payload,
+        PqTransportPublicKey, encode_wire, seal_pq_envelope, try_unpack_jit_outbound_payload,
     },
+    engine::WireEnvelope,
     error::Result,
-    storage::{OutboundQueueItem, Storage},
+    storage::{ContactDeviceRecord, OutboundQueueItem, Storage},
     transport::{EndpointHandle, SubrosaTransport},
 };
 
@@ -155,27 +156,10 @@ pub fn prepare_due_outbound_batch(
                 item.padded_payload,
             ),
             Some(dev) => match EndpointHandle::parse(&dev.endpoint_handle) {
-                Ok(ep) => {
-                    let sealed = if let Some(envelope_json) =
-                        try_unpack_jit_outbound_payload(&item.padded_payload)?
-                    {
-                        let x25519_pk: [u8; X25519_PK_LEN] = dev
-                            .transport_pubkey_x25519
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| {
-                                crate::error::SubrosaError::Crypto("invalid peer x25519 key")
-                            })?;
-                        let recipient_pk = PqTransportPublicKey {
-                            mlkem1024_ek: dev.transport_pubkey_mlkem1024,
-                            x25519_pk,
-                        };
-                        seal_pq_envelope(&recipient_pk, &envelope_json)?
-                    } else {
-                        item.padded_payload
-                    };
-                    (PreparedTarget::Ready(ep), sealed)
-                }
+                Ok(ep) => match prepare_payload(&dev, &item.padded_payload) {
+                    Ok(sealed) => (PreparedTarget::Ready(ep), sealed),
+                    Err(code) => (PreparedTarget::Invalid(code), item.padded_payload),
+                },
                 Err(_) => (PreparedTarget::Invalid("invalid_endpoint"), item.padded_payload),
             },
         };
@@ -200,6 +184,30 @@ pub fn prepare_due_outbound_batch(
         });
     }
     Ok(prepared)
+}
+
+pub(crate) fn prepare_payload(
+    device: &ContactDeviceRecord,
+    payload: &[u8],
+) -> std::result::Result<Vec<u8>, &'static str> {
+    let Some(mut wire) = try_unpack_jit_outbound_payload(payload).map_err(|_| "invalid_queue_payload")? else {
+        if payload.first() == Some(&2) {
+            return Err("unsupported_queued_wire_version");
+        }
+        return Ok(payload.to_vec());
+    };
+    if wire.first() == Some(&b'{') {
+        // Earlier JIT entries stored JSON inside SQLCipher. Convert them at delivery.
+        let legacy: WireEnvelope =
+            serde_json::from_slice(&wire).map_err(|_| "invalid_queue_payload")?;
+        wire = encode_wire(&legacy).map_err(|_| "invalid_queue_payload")?;
+    }
+    let recipient_pk = PqTransportPublicKey {
+        mlkem1024_ek: device.transport_pubkey_mlkem1024.clone(),
+        x25519_pk: device.transport_pubkey_x25519.as_slice().try_into()
+            .map_err(|_| "invalid_target_key")?,
+    };
+    seal_pq_envelope(&recipient_pk, &wire).map_err(|_| "invalid_queue_payload")
 }
 
 /// Phase C of non-blocking queue flush: commits ACK, retry backoff, or permanent failure.
@@ -323,6 +331,11 @@ async fn deliver_single_queue_item(
         return fail_permanent(storage, item, "invalid_endpoint", now_unix, stats);
     };
 
+    let payload = match prepare_payload(&contact_dev, &item.padded_payload) {
+        Ok(payload) => payload,
+        Err(code) => return fail_permanent(storage, item, code, now_unix, stats),
+    };
+
     storage.update_outbound_state(
         &item.queue_id,
         "in_flight",
@@ -333,7 +346,7 @@ async fn deliver_single_queue_item(
     )?;
 
     match sender
-        .send_padded_frame(&endpoint, &item.padded_payload)
+        .send_padded_frame(&endpoint, &payload)
         .await
     {
         Ok(()) => {

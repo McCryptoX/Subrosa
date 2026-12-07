@@ -128,14 +128,18 @@ pub struct DeviceCert {
     /// Certificate format version (`2` = CNSA 2.0+ hybrid root signatures).
     pub version: u16,
     /// Pinned hybrid root verifying key (`Ed25519 32 B || ML-DSA-87 2592 B`, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub root_signing_pubkey_b64: String,
     /// Installation device identifier.
     pub device_id: String,
     /// Device Ed25519 verifying key (32 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub device_signing_pubkey_b64: String,
     /// Device X25519 transport public key (32 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_x25519_b64: String,
     /// Device ML-KEM-1024 encapsulation key (1568 bytes, base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub transport_pubkey_mlkem1024_b64: String,
     /// Device v3 `.onion` endpoint handle (redacted in `Debug`).
     pub device_endpoint_onion: String,
@@ -146,8 +150,10 @@ pub struct DeviceCert {
     /// Whether receiving contacts should treat prior devices of this root key as superseded.
     pub revoke_prior_devices: bool,
     /// Ed25519 signature over canonical certificate fields by `RootIdentityKey` (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub root_signature_b64: String,
     /// ML-DSA-87 signature (4627 bytes) over the same canonical certificate fields (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub root_signature_mldsa87_b64: String,
 }
 
@@ -364,10 +370,12 @@ pub struct OneTimeInviteToken {
     /// Invitation identifier.
     pub invite_id: String,
     /// Random 256-bit single-use secret (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub invite_secret_b64: String,
     /// Dedicated rotatable invite `.onion` address (distinct from chat `.onion`).
     pub invite_endpoint: String,
     /// Initial MLS `KeyPackage` (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub mls_key_package_b64: String,
     /// Expiration UNIX timestamp (seconds).
     pub expires_at: i64,
@@ -581,10 +589,13 @@ pub struct InviteFetchRequest {
     /// Request schema version (`2`).
     pub version: u16,
     /// 256-bit `invite_secret` proving possession of the unconsumed invite token (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub invite_secret_b64: String,
     /// Ephemeral one-shot `ML-KEM-1024` encapsulation key for encrypting the response (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub reply_mlkem1024_ek_b64: String,
     /// Ephemeral one-shot `X25519` public key for encrypting the response (base64url).
+    #[serde(with = "crate::crypto::wire_bytes")]
     pub reply_x25519_pk_b64: String,
 }
 
