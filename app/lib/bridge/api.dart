@@ -18,6 +18,12 @@ void initBridgeRuntime() => RustLib.instance.api.crateApiInitBridgeRuntime();
 bool isProfileInitialized({required String dataDir}) =>
     RustLib.instance.api.crateApiIsProfileInitialized(dataDir: dataDir);
 
+/// Estimates how guessable a passphrase is locally and returns a score from 0 to 4.
+Future<int> estimatePassphraseStrength({required String passphrase}) => RustLib
+    .instance
+    .api
+    .crateApiEstimatePassphraseStrength(passphrase: passphrase);
+
 /// Unlocks an existing encrypted profile or initializes a brand-new profile with Argon2id.
 ///
 /// # Errors

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -5,83 +6,76 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/api.dart' as api;
 
-/// Evaluates passphrase strength for setup and backup dialogs (0 = empty, 1 = weak, 2 = good, 3 = strong).
-class PasswordStrengthInfo {
-  const PasswordStrengthInfo({
-    required this.level,
-    required this.label,
-    this.warning,
-  });
-
-  final int level;
-  final String label;
-  final String? warning;
-}
-
-PasswordStrengthInfo evaluatePasswordStrength(
-  String password, {
-  int recommendedMin = 12,
-}) {
-  if (password.isEmpty) {
-    return const PasswordStrengthInfo(level: 0, label: '');
-  }
-  final int len = password.runes.length;
-  int variety = 0;
-  if (RegExp(r'[a-z]').hasMatch(password)) {
-    variety++;
-  }
-  if (RegExp(r'[A-Z]').hasMatch(password)) {
-    variety++;
-  }
-  if (RegExp(r'[0-9]').hasMatch(password)) {
-    variety++;
-  }
-  if (RegExp(r'[^A-Za-z0-9]').hasMatch(password)) {
-    variety++;
-  }
-
-  if (len < recommendedMin) {
-    return PasswordStrengthInfo(
-      level: 1,
-      label: 'Passwort-Stärke: Schwach ($len Zeichen)',
-      warning:
-          'Unter $recommendedMin Zeichen ist anfälliger für Offline-Wörterbuchangriffe. Empfohlen ist eine längere Passphrase.',
-    );
-  }
-  if (len >= 16 && variety >= 2 || len >= 20) {
-    return const PasswordStrengthInfo(
-      level: 3,
-      label: 'Passwort-Stärke: Stark',
-    );
-  }
-  return const PasswordStrengthInfo(
-    level: 2,
-    label: 'Passwort-Stärke: Gut (16+ Zeichen für maximalen Schutz)',
-  );
-}
-
-/// Compact live passphrase strength bar without OpSec-sensitive terminology.
-class PasswordStrengthBar extends StatelessWidget {
-  const PasswordStrengthBar({
-    super.key,
-    required this.password,
-    this.recommendedMin = 12,
-  });
+/// Shows a local estimate while setting a new passphrase.
+class PasswordStrengthBar extends StatefulWidget {
+  const PasswordStrengthBar({super.key, required this.password});
 
   final String password;
-  final int recommendedMin;
+
+  @override
+  State<PasswordStrengthBar> createState() => _PasswordStrengthBarState();
+}
+
+class _PasswordStrengthBarState extends State<PasswordStrengthBar> {
+  Timer? _debounce;
+  int _revision = 0;
+  int? _score;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleEstimate();
+  }
+
+  @override
+  void didUpdateWidget(covariant PasswordStrengthBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.password != widget.password) {
+      _scheduleEstimate();
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
+  }
+
+  void _scheduleEstimate() {
+    _score = null;
+    _debounce?.cancel();
+    final int revision = ++_revision;
+    final String password = widget.password;
+    if (password.isEmpty) {
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 200), () async {
+      try {
+        final int score = await api.estimatePassphraseStrength(
+          passphrase: password,
+        );
+        if (mounted && revision == _revision) {
+          setState(() => _score = score);
+        }
+      } catch (_) {
+        // The recommendation is still available if the local estimate fails.
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final PasswordStrengthInfo info = evaluatePasswordStrength(
-      password,
-      recommendedMin: recommendedMin,
-    );
-    if (info.level == 0) {
+    if (widget.password.isEmpty) {
       return const SizedBox.shrink();
     }
+    final (int level, String label) = switch (_score) {
+      4 => (3, 'Passwort-Stärke: Stark'),
+      3 => (2, 'Passwort-Stärke: Gut'),
+      null => (0, ''),
+      _ => (1, 'Passwort-Stärke: Schwach'),
+    };
     final ColorScheme scheme = Theme.of(context).colorScheme;
-    final Color barColor = switch (info.level) {
+    final Color barColor = switch (level) {
       1 => scheme.error,
       2 => const Color(0xFFFBBF24),
       _ => const Color(0xFF34D399),
@@ -91,39 +85,35 @@ class PasswordStrengthBar extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
-            children: List<Widget>.generate(3, (int idx) {
-              final bool active = idx < info.level;
-              return Expanded(
-                child: Container(
-                  height: 4,
-                  margin: EdgeInsets.only(right: idx < 2 ? 6 : 0),
-                  decoration: BoxDecoration(
-                    color: active
-                        ? barColor
-                        : scheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(2),
+          if (level > 0) ...<Widget>[
+            Row(
+              children: List<Widget>.generate(3, (int idx) {
+                final bool active = idx < level;
+                return Expanded(
+                  child: Container(
+                    height: 4,
+                    margin: EdgeInsets.only(right: idx < 2 ? 6 : 0),
+                    decoration: BoxDecoration(
+                      color: active ? barColor : scheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
-                ),
-              );
-            }),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            info.label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: barColor,
-                  fontWeight: FontWeight.w600,
-                ),
-          ),
-          if (info.warning != null) ...<Widget>[
+                );
+              }),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: barColor, fontWeight: FontWeight.w600),
+            ),
+          ],
+          if (level < 3) ...<Widget>[
             const SizedBox(height: 3),
             Text(
-              info.warning!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    fontSize: 11.5,
-                    color: scheme.onSurfaceVariant,
-                  ),
+              'Empfehlung: sechs zufällig ausgewürfelte Wörter (Diceware).',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(fontSize: 11.5, color: scheme.onSurfaceVariant),
             ),
           ],
         ],
@@ -1590,10 +1580,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                   border: OutlineInputBorder(),
                 ),
               ),
-              PasswordStrengthBar(
-                password: _passCtrl.text,
-                recommendedMin: 14,
-              ),
+              PasswordStrengthBar(password: _passCtrl.text),
               const SizedBox(height: 12),
               TextField(
                 controller: _confirmCtrl,

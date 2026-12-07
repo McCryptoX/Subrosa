@@ -320,6 +320,12 @@ pub fn is_profile_initialized(data_dir: String) -> bool {
     db_path.is_file() && salt_path.is_file()
 }
 
+/// Estimates how guessable a passphrase is locally and returns a score from 0 to 4.
+pub fn estimate_passphrase_strength(passphrase: String) -> u8 {
+    let passphrase = SecretString::from(passphrase);
+    zxcvbn::zxcvbn(passphrase.expose_secret(), &[]).score().into()
+}
+
 /// Unlocks an existing encrypted profile or initializes a brand-new profile with Argon2id.
 ///
 /// # Errors
@@ -1938,6 +1944,16 @@ mod tests {
         assert!(re_status.unlocked);
         lock_profile().await?;
         Ok(())
+    }
+
+    #[test]
+    fn passphrase_estimator_penalizes_patterns_even_when_long() {
+        assert!(estimate_passphrase_strength("passwordpasswordpassword".into()) <= 2);
+        assert!(estimate_passphrase_strength("aaaaaaaaaaaaaaaaaaaaaaaa".into()) <= 2);
+        assert_eq!(
+            estimate_passphrase_strength("sparkle magma oyster flannel orbit cobblestone".into()),
+            4
+        );
     }
 
     #[test]
