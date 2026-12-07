@@ -152,15 +152,15 @@ void main() {
         lastActivityUnix: PlatformInt64Util.from(1733486460),
         framesSent: BigInt.from(3),
         framesReceived: BigInt.from(2),
-        bytesSentPadded: BigInt.from(12288),
-        bytesReceivedPadded: BigInt.from(8192),
+        bytesSentPadded: BigInt.from((40 + 44 + 48) * 1024),
+        bytesReceivedPadded: BigInt.from((40 + 44) * 1024),
         lastRoundtripMs: 412,
         pendingOutbound: 1,
         events: <api.ConnectionEventDto>[
           api.ConnectionEventDto(
             timestampUnix: PlatformInt64Util.from(1733486460),
             kind: 'tx',
-            message: '4 KB verschlüsselt zugestellt (412 ms)',
+            message: '48 KiB verschlüsselt zugestellt (412 ms)',
           ),
         ],
       );
@@ -199,10 +199,12 @@ void main() {
       expect(find.text('Online'), findsOneWidget);
       expect(find.text('Chats: Bereit'), findsOneWidget);
       expect(find.text('Netzwerk bereit'), findsOneWidget);
+      expect(find.text('Datenverkehr'), findsOneWidget);
+      expect(find.text('↑ 132 KiB   ↓ 84 KiB'), findsOneWidget);
       expect(find.text('412 ms'), findsOneWidget);
       expect(find.text('Ereignisprotokoll'), findsOneWidget);
       expect(
-        find.text('4 KB verschlüsselt zugestellt (412 ms)'),
+        find.text('48 KiB verschlüsselt zugestellt (412 ms)'),
         findsOneWidget,
       );
       expect(find.text('Netzwerk-Einstellungen'), findsOneWidget);
