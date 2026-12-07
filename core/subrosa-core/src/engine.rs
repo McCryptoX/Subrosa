@@ -3267,6 +3267,7 @@ impl SubrosaEngine {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_reconnect_to_conversations(
         &self,
         provider: &SubrosaMlsProvider<'_>,
@@ -3300,13 +3301,25 @@ impl SubrosaEngine {
                 .collect();
 
             let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
-            let signer = Self::load_own_mls_signer(provider, &group)?;
             let mut remove_leaves = Vec::new();
             for old_dev in &old_devs {
                 if let Some(leaf) = MlsService::find_member_leaf_index(&group, old_dev.as_bytes()) {
                     remove_leaves.push(leaf);
                 }
             }
+            // Every remaining member receives a Reconnect. Exactly one of them, the one with
+            // the smallest device id, re-adds the device and distributes the commit; if each
+            // member committed on its own, groups of three or more would fork.
+            let leader = group
+                .members()
+                .filter(|m| !remove_leaves.contains(&m.index))
+                .map(|m| m.credential.serialized_content().to_vec())
+                .filter(|identity| identity.as_slice() != cert.device_id.as_bytes())
+                .min();
+            if leader.as_deref() != Some(self.local_device.device_id.as_bytes()) {
+                continue;
+            }
+            let signer = Self::load_own_mls_signer(provider, &group)?;
 
             let swap = if remove_leaves.is_empty() {
                 MlsService::add_members(provider, &mut group, &signer, &[fresh_kp_bytes])?
@@ -3346,6 +3359,33 @@ impl SubrosaEngine {
             conv.state = "active".into();
             conv.updated_at = now;
             self.storage.upsert_conversation(&conv)?;
+
+            let other_devices: Vec<String> = members
+                .iter()
+                .filter(|m| {
+                    m.account_id != contact_account_id
+                        && m.device_id != self.local_device.device_id
+                })
+                .map(|m| m.device_id.clone())
+                .collect();
+            if !other_devices.is_empty() {
+                let display_name = self
+                    .storage
+                    .get_contact(contact_account_id)?
+                    .map_or_else(|| contact_account_id.to_owned(), |c| c.display_name);
+                self.enqueue_member_addition_commit(
+                    &conv.conversation_id,
+                    &other_devices,
+                    &swap.commit_bytes,
+                    (contact_account_id.to_owned(), cert.device_id.clone()),
+                    MemberCertEntry {
+                        account_id: contact_account_id.to_owned(),
+                        display_name,
+                        device_cert: cert.clone(),
+                    },
+                    now,
+                )?;
+            }
 
             let refreshed_members: Vec<(String, String)> = self
                 .storage
@@ -3463,6 +3503,7 @@ impl SubrosaEngine {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_inbound_commit(
         &self,
         provider: &SubrosaMlsProvider<'_>,
@@ -3519,6 +3560,23 @@ impl SubrosaEngine {
                 }
                 let added_certs: Vec<MemberCertEntry> = added.iter().copied().cloned().collect();
                 self.apply_member_certs(&added_certs, now)?;
+                // Stop routing to devices this commit removed from the group.
+                let previous_members = self.storage.list_active_members(conversation_id)?;
+                for mut member in previous_members.iter().cloned() {
+                    if MlsService::find_member_leaf_index(&group, member.device_id.as_bytes())
+                        .is_none()
+                    {
+                        member.membership_state = "removed".into();
+                        member.updated_at = now;
+                        self.storage.upsert_conversation_member(&member)?;
+                    }
+                }
+                let only_replaced_devices = !added_certs.is_empty()
+                    && added_certs.iter().all(|entry| {
+                        previous_members
+                            .iter()
+                            .any(|m| m.account_id == entry.account_id)
+                    });
                 let added_devices: Vec<(String, String)> = added_certs
                     .iter()
                     .map(|entry| {
@@ -3543,7 +3601,9 @@ impl SubrosaEngine {
                             updated_at: now,
                         })?;
                 }
-                if !added_devices.is_empty() {
+                if only_replaced_devices {
+                    self.insert_system_notice(conversation_id, SYSTEM_KEY_NOTICE, now)?;
+                } else if !added_devices.is_empty() {
                     self.insert_system_notice(
                         conversation_id,
                         "Neues Mitglied zur Gruppe hinzugefügt.",
@@ -5449,6 +5509,87 @@ mod tests {
             device_cert: bob_cert,
         }];
         assert!(!alice.added_leaf_is_certified(&forged, &offered));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_resyncs_a_three_person_group_without_forking() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let dir_c = tempdir()?;
+        let (mut alice, _) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (mut carol, ep_c) = init_test_engine(dir_c.path(), "Carol", 'c')?;
+        let inv_b = fetch_test_invite(&mut bob, &ep_b)?;
+        let inv_c = fetch_test_invite(&mut carol, &ep_c)?;
+        let (conv_id, _) = alice.create_group_from_invites("Familie", vec![inv_b, inv_c])?;
+        assert_eq!(deliver_due_frames(&alice, &[&bob, &carol])?, 2);
+
+        let backup_pass = SecretString::from("offline-backup-pass-987".to_owned());
+        let backup =
+            alice.export_backup_bytes(&backup_pass, false, BackupKdfParams::fast_for_tests())?;
+        drop(alice);
+        let dir_a_new = tempdir()?;
+        let restored = SubrosaEngine::restore_from_backup_bytes(
+            &dir_a_new.path().join("subrosa.db"),
+            &dir_a_new.path().join("keystore.salt"),
+            &Argon2idMasterPasswordProvider::new(
+                SecretString::from("new-device-pw-456".to_owned()),
+                Argon2Params::fast_for_tests(),
+            ),
+            &backup,
+            &backup_pass,
+            "Mac-A2",
+        )?;
+
+        // Both remaining members receive a Reconnect, but only one of them may commit.
+        assert_eq!(deliver_due_frames(&restored, &[&bob, &carol])?, 2);
+        let (leader, follower) = if bob.local_device_id() < carol.local_device_id() {
+            (&bob, &carol)
+        } else {
+            (&carol, &bob)
+        };
+        assert_eq!(deliver_due_frames(follower, &[&restored, leader])?, 0);
+        // The leader sends the Welcome to the restored device and the Commit to the follower.
+        assert_eq!(deliver_due_frames(leader, &[&restored, follower])?, 2);
+
+        let state = |engine: &SubrosaEngine| -> Result<(u64, Option<Vec<u8>>, String)> {
+            let conv = engine
+                .storage()
+                .get_conversation(&conv_id)?
+                .ok_or(SubrosaError::Serialization("missing conversation"))?;
+            Ok((conv.current_epoch, conv.epoch_authenticator, conv.state))
+        };
+        let restored_state = state(&restored)?;
+        assert_eq!(restored_state.2, "active");
+        assert_eq!(state(&bob)?, restored_state);
+        assert_eq!(state(&carol)?, restored_state);
+        for engine in [&bob, &carol] {
+            let active = engine.storage().list_active_members(&conv_id)?;
+            assert_eq!(active.len(), 3);
+            assert!(active.iter().any(|m| m.device_id == restored.local_device_id()));
+        }
+
+        restored.queue_text_message(&conv_id, "Wieder da")?;
+        assert_eq!(deliver_due_frames(&restored, &[&bob, &carol])?, 2);
+        follower.queue_text_message(&conv_id, "Willkommen zurück")?;
+        assert_eq!(deliver_due_frames(follower, &[&restored, leader])?, 2);
+        for engine in [&bob, &carol] {
+            assert!(
+                engine
+                    .storage()
+                    .list_messages(&conv_id)?
+                    .iter()
+                    .any(|m| m.body_text == "Wieder da")
+            );
+        }
+        assert!(
+            restored
+                .storage()
+                .list_messages(&conv_id)?
+                .iter()
+                .any(|m| m.body_text == "Willkommen zurück")
+        );
         Ok(())
     }
 }
