@@ -95,10 +95,10 @@ open /Applications/Subrosa.app
 <details>
 <summary><strong>Deep Dive: Invites, Serverless MLS Fork Policy, Receipts & Backups</strong></summary>
 
-- **QR-Ready Single-Use Invites (`subrosa://inv2/...`, 189 chars) & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) active only while unconsumed invites remain. Because full post-quantum MLS `KeyPackage`s + dual-signed `DeviceCert`s (~15–22 KB) exceed single-QR capacity, `subrosa://inv2/...` encodes a fixed 130-byte binary token (`189` chars total) containing the invite `.onion`, 256-bit `invite_secret`, 256-bit `SHA-512/256` `RootIdentityKey` pin, and 24h expiry. On redemption, the peer fetches the `KeyPackage` + `DeviceCert` over the invite Onion Service inside a one-shot ephemeral `ML-KEM-1024 + X25519` envelope and verifies both the out-of-band root-key pin and dual signatures (legacy `subrosa://invite/...` tokens remain accepted). Invalid, expired, or reused secrets trigger a 0-byte `SilentDrop` with zero oracle leakage.
-- **Safe Fork Resolution & Partition Tolerance (`paused_membership_changed`):** Concurrent MLS commits over asynchronous circuits are ordered deterministically with `out_of_order_tolerance = 64`, `max_past_epochs = 3`, `mls_epoch`-aware delayed-commit handling, and a 60-second epoch-leader cooldown against reboot storms. If an unsent queued message or losing-branch message encounters a membership change (`Add`/`Remove`), Subrosa pauses auto-re-encryption and lets the user confirm or discard.
+- **QR-Ready Single-Use Invites (`subrosa://inv2/...`, 189 chars) & Anti-Spam:** Subrosa isolates the long-lived chat Onion endpoint from a rotatable invite listener (`invite-hs-<generation>`) shared by the current network session. Because full post-quantum MLS `KeyPackage`s + dual-signed `DeviceCert`s (~15–22 KB) exceed single-QR capacity, `subrosa://inv2/...` encodes a fixed 130-byte binary token (`189` chars total) containing the invite `.onion`, 256-bit `invite_secret`, 256-bit `SHA-512/256` `RootIdentityKey` pin, and 24h expiry. On redemption, the peer fetches the `KeyPackage` + `DeviceCert` over the invite Onion Service inside a one-shot ephemeral `ML-KEM-1024 + X25519` envelope and verifies both the out-of-band root-key pin and dual signatures. Invalid, expired, or reused secrets trigger a 0-byte `SilentDrop` with zero oracle leakage.
+- **MLS Partition Tolerance (`paused_membership_changed`):** MLS accepts reordered messages within its configured window and retries messages that arrive ahead of a delayed commit. Tests compare epoch authenticators after partitions heal. A membership change pauses unsent messages until the user confirms or discards them. Automatic recovery from independently committed branches remains planned.
 - **Reciprocal Read Receipts (`Lesebestätigungen senden`):** When disabled under **Profil & Datenschutz**, outgoing `WireEnvelope::ReadReceipt` messages are suppressed and incoming read timestamps are neither saved nor displayed as blue checkmarks (while MLS frames continue decrypting to preserve secret-tree synchronization).
-- **Portable Backups without Ratchet Reuse:** `*.subrosa-backup` files are encrypted with Argon2id (`128 MiB`, `t=4`, `p=4`) + HKDF-SHA512 + AES-256-GCM. Active ephemeral MLS ratchet keys and outbound queues are **never** exported. Upon restore, fresh device/MLS keys are generated, `sequence_number` increments, and signed `WireEnvelope::Reconnect` envelopes silently re-key peers without breaking verification.
+- **Portable Backups without Ratchet Reuse:** `*.subrosa-backup` files are encrypted with Argon2id (`128 MiB`, `t=4`, `p=4`) + HKDF-SHA512 + AES-256-GCM. Active ephemeral MLS ratchet keys and outbound queues are **never** exported. Upon restore, fresh device/MLS keys and a time-based monotonic certificate sequence are generated, and signed `WireEnvelope::Reconnect` envelopes silently re-key peers without breaking verification.
 
 </details>
 
@@ -114,7 +114,7 @@ flowchart TB
     end
 
     subgraph FFI["Typed FFI Boundary (flutter_rust_bridge v2.13)"]
-        Bridge["libsubrosa_core (api.rs &lt;-&gt; api.dart)<br/>No Secrets, Passphrases, or .onion Handles Cross FFI"]
+        Bridge["libsubrosa_core (api.rs &lt;-&gt; api.dart)<br/>Typed Local API with Redacted Status"]
     end
 
     subgraph Core["Rust Core Engine (core/subrosa-core — unsafe_code = deny)"]
@@ -148,6 +148,8 @@ flowchart TB
 
 ## Cryptographic Stack
 
+The current alpha uses outer wire version 3 and MessagePack. Update all communicating clients together and request fresh QR invitations when moving from an older alpha.
+
 Targeting **NSA CNSA 2.0** (algorithms) combined with **BSI TR-02102-1 (2026-01)** hybrid key exchange/signatures *(note: CNSA 2.0 itself does not mandate hybrid KEMs, whereas BSI recommends `ML-KEM-1024 + ECDH`)*:
 
 | Layer | Standard / Target | Implementation (`core/subrosa-core`) |
@@ -156,7 +158,7 @@ Targeting **NSA CNSA 2.0** (algorithms) combined with **BSI TR-02102-1 (2026-01)
 | **Group Ratchet & PFS/PCS** | RFC 9420 MLS + Experimental PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906` — experimental IETF `draft-ietf-mls-pq-ciphersuites` codepoint, not yet finalized by IANA) via OpenMLS + Libcrux (`out_of_order_tolerance = 64`, `max_past_epochs = 3`) |
 | **Hybrid Root & Cert Signatures** | BSI Hybrid + FIPS 204 | Dual signature `Ed25519 + ML-DSA-87` required on `RootIdentityKey` & `DeviceCert` v2 (`2,624 B` pubkey) |
 | **Authenticated Encryption** | 256-bit AEAD | `AES-256-GCM` with CSPRNG 96-bit nonces, 128-bit tags, and full header AAD |
-| **Traffic Analysis Shaping** | Coarse Bucket + CSPRNG Jitter | **`16 KB` coarse bucket alignment + `0..=2 × 4 KB` unbiased CSPRNG jitter** (`{16, 20, 24} KB` overlapping distribution for receipts, standard texts, commits, invite fetches, and 1:1 welcomes; `16 KB` UTF-8 text cap) |
+| **Traffic Analysis Shaping** | Coarse Bucket + CSPRNG Jitter | **40 KiB buckets with 0–2 random 4 KiB blocks.** Measured receipts, standard texts, ordinary commits and 1:1 invite acceptance use `{40, 44, 48} KiB`. Larger group handshakes can use larger buckets. |
 | **Database at Rest** | Encrypted Local Store | `SQLCipher` (`AES-256-CBC`, pinned `HMAC_SHA512` & `PBKDF2_HMAC_SHA512`, `secure_delete = ON`) |
 | **Password KDF** | Memory-Hard KDF | `Argon2id` (`64 MiB`, `t=3`, `p=4` local; `128 MiB`, `t=4`, `p=4` backup; 256-bit random salt) |
 | **Memory & Code Hygiene** | Zero-Leak Rust Policy | `unsafe_code = "deny"`, `unwrap/expect/panic = "deny"`, `ZeroizeOnDrop`, `SecretBox`, `ConstantTimeEq`, redacted `Debug` |
