@@ -39,7 +39,8 @@ fn fetch_test_invite(
     let token = engine.create_compact_one_time_invite(endpoint, 3600)?;
     let (compact, _, ephemeral, request) =
         SubrosaEngine::prepare_compact_invite_fetch(&token, current_unix_ts())?;
-    let InviteStreamReply::Payload(response) = engine.handle_incoming_invite_exchange(&request)? else {
+    let InviteStreamReply::Payload(response) = engine.handle_incoming_invite_exchange(&request)?
+    else {
         return Err(SubrosaError::Transport("expected invite bundle".into()));
     };
     SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral, &response)
@@ -408,6 +409,106 @@ fn chaos_multi_party_mls_split_brain_and_remove_wins() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn mls_epochs_converge_after_seeded_partitions_and_delayed_commits() -> Result<()> {
+    for seed in 1_u64..=12 {
+        let mut rng = DeterministicRng::new(seed);
+        let stores = [0x51, 0x52, 0x53, 0x54]
+            .map(|byte| Storage::open_in_memory(&secrecy::SecretBox::new(Box::new([byte; 32]))));
+        let [a, b, c, d] = stores;
+        let (a, b, c, d) = (a?, b?, c?, d?);
+        let sender = SubrosaMlsProvider::new(a.connection())?;
+        let receivers = [b.connection(), c.connection(), d.connection()]
+            .into_iter()
+            .map(SubrosaMlsProvider::new)
+            .collect::<Result<Vec<_>>>()?;
+        let (credential, signer, _) =
+            MlsService::generate_identity_and_key_package(&sender, b"dev-sender")?;
+        let mut packages = Vec::new();
+        for (index, receiver) in receivers.iter().enumerate() {
+            let device = format!("dev-receiver-{index}");
+            let (_, _, package) =
+                MlsService::generate_identity_and_key_package(receiver, device.as_bytes())?;
+            packages.push(package);
+        }
+        let package_refs = packages.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut head = MlsService::create_group(&sender, &signer, credential, &seed.to_be_bytes())?;
+        let initial = MlsService::add_members(&sender, &mut head, &signer, &package_refs)?;
+        let mut groups = receivers
+            .iter()
+            .map(|receiver| MlsService::join_from_welcome(receiver, &initial.welcome_bytes))
+            .collect::<Result<Vec<_>>>()?;
+
+        let isolated = rng.next_usize(groups.len());
+        let mut commits = Vec::new();
+        let mut delayed = Vec::new();
+        let mut next = vec![0; groups.len()];
+        for index in 0..(2 + rng.next_usize(4)) {
+            let commit = MlsService::self_update(&sender, &mut head, &signer)?;
+            for (peer, (receiver, group)) in receivers.iter().zip(&mut groups).enumerate() {
+                if peer == isolated || next[peer] != index || rng.next_usize(3) == 0 {
+                    delayed.push((peer, index));
+                } else {
+                    MlsService::process_incoming(receiver, group, &commit.commit_bytes)?;
+                    next[peer] += 1;
+                }
+            }
+            commits.push(commit);
+        }
+        assert!(groups[isolated].epoch() < head.epoch(), "seed {seed}");
+
+        // Heal the partition with a shuffled delivery schedule. Premature commits are retried.
+        rng.shuffle(&mut delayed);
+        while !delayed.is_empty() {
+            let before = delayed.len();
+            let mut retry = Vec::new();
+            for (peer, index) in delayed {
+                let result = MlsService::process_incoming(
+                    &receivers[peer],
+                    &mut groups[peer],
+                    &commits[index].commit_bytes,
+                );
+                if index == next[peer] {
+                    assert!(
+                        matches!(result?, ProcessedMlsEvent::CommitApplied { .. }),
+                        "seed {seed}"
+                    );
+                    next[peer] += 1;
+                } else {
+                    assert!(result.is_err(), "seed {seed}, peer {peer}, commit {index}");
+                    retry.push((peer, index));
+                }
+            }
+            assert!(
+                retry.len() < before,
+                "seed {seed}: no progress after partition healed"
+            );
+            delayed = retry;
+        }
+
+        let ciphertext = MlsService::encrypt_application_message(
+            &sender,
+            &mut head,
+            &signer,
+            b"after partition",
+        )?;
+        for (receiver, group) in receivers.iter().zip(&mut groups) {
+            assert_eq!(group.epoch(), head.epoch(), "seed {seed}");
+            assert_eq!(
+                group.epoch_authenticator().as_slice(),
+                head.epoch_authenticator().as_slice(),
+                "seed {seed}",
+            );
+            assert!(matches!(
+                MlsService::process_incoming(receiver, group, &ciphertext)?,
+                ProcessedMlsEvent::ApplicationMessage { plaintext, .. }
+                    if plaintext == b"after partition"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct InFlightFrame {
     sender_idx: usize,
@@ -657,7 +758,10 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
         //    Alice's Commit to Bob & Carol is delayed on slow circuits!
         let inv_d = fetch_test_invite(&mut dave, &ep_d)?;
         let _ = alice.add_member_to_group_by_invite(&conv_id, inv_d)?;
-        assert_eq!(deliver_targeted_only(&alice, &dave, Some("invite_accept"))?, 1);
+        assert_eq!(
+            deliver_targeted_only(&alice, &dave, Some("invite_accept"))?,
+            1
+        );
 
         // Dave (already at epoch 2!) immediately bursts 3 messages that overtake Alice's Commit
         // and arrive at Carol & Bob while Carol & Bob are STILL at epoch 1!

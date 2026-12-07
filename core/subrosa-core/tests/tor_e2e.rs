@@ -21,7 +21,10 @@ use subrosa_core::{
     error::{Result, SubrosaError},
     keystore::{Argon2Params, Argon2idMasterPasswordProvider},
     storage::current_unix_ts,
-    transport::{InviteStreamExchange, InviteStreamReply, NetworkConfig, ProxyConfig, SubrosaTransport, TransportMode},
+    transport::{
+        InviteStreamExchange, InviteStreamReply, NetworkConfig, ProxyConfig, SubrosaTransport,
+        TransportMode,
+    },
 };
 use tempfile::tempdir;
 use tokio::{
@@ -262,8 +265,12 @@ async fn run_two_peer_tor_conversation(
     )?;
 
     let (invite_tx, mut invite_rx) = mpsc::channel(16);
-    let invite_endpoint = bob_transport.ensure_invite_exchange_endpoint(1, invite_tx).await?;
-    bob_transport.wait_until_invite_reachable(Duration::from_secs(150)).await?;
+    let invite_endpoint = bob_transport
+        .ensure_invite_exchange_endpoint(1, invite_tx)
+        .await?;
+    bob_transport
+        .wait_until_invite_reachable(Duration::from_secs(150))
+        .await?;
     let invite = bob.create_compact_one_time_invite(&invite_endpoint, 3600)?;
     let (compact, endpoint, ephemeral, request) =
         SubrosaEngine::prepare_compact_invite_fetch(&invite, current_unix_ts())?;
@@ -277,7 +284,10 @@ async fn run_two_peer_tor_conversation(
         flush_with_tor_retries(&alice, &alice_transport),
         reply_to_invite_exchange(&bob, &mut invite_rx),
     )?;
-    assert_eq!(bob.compute_conversation_safety_code(&conv_id)?.as_deref(), Some(code_ab.as_str()));
+    assert_eq!(
+        bob.compute_conversation_safety_code(&conv_id)?.as_deref(),
+        Some(code_ab.as_str())
+    );
 
     // 2. Alice -> Bob PQ-hybrid + MLS 4-KB-padded text message over live Tor.
     alice.queue_text_message(&conv_id, "Hallo Bob über Subrosa PQ-MLS!")?;
