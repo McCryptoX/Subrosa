@@ -1,38 +1,40 @@
-# Contributing to Subrosa
+# Mitwirken an Subrosa
 
-Thank you for your interest in contributing to **Subrosa**. Because Subrosa targets high-assurance post-quantum peer-to-peer messaging, every contribution must obey strict architectural, cryptographic, and OpSec boundaries.
+Danke für dein Interesse an **Subrosa**. Subrosa ist ein Post-Quanten-Messenger mit hohem Sicherheitsanspruch. Jeder Beitrag muss deshalb strenge Grenzen bei Architektur, Kryptographie und Benennung einhalten.
 
 ---
 
-## Core Architectural Rules
+## Architekturregeln
 
-1. **Zero Security Logic in Dart (`app/`):**
-   - All cryptography, MLS protocol handling, SQLCipher storage, queuing, and Tor transport live exclusively inside `core/subrosa-core/`.
-   - Never add cryptographic, SQL, networking, or protocol packages to `app/pubspec.yaml`.
-2. **Typed & Redacted FFI Boundary:**
-   - Expose only minimal DTOs and actions in `core/subrosa-core/src/api.rs`.
-   - Never expose raw secret seeds, passphrases, or `.onion` endpoint handles across the FFI boundary or in error messages/logs.
-3. **Strict Rust Safety & Lint Policy (`Cargo.toml`):**
-   - `unsafe_code = "deny"` on all handwritten Rust code (`frb_generated` is isolated in `lib.rs`).
+1. **Keine Sicherheitslogik in Dart (`app/`):**
+   - Kryptographie, MLS, SQLCipher-Speicher, Warteschlange und Tor-Transport liegen ausschließlich in `core/subrosa-core/`.
+   - Füge `app/pubspec.yaml` niemals Pakete für Kryptographie, SQL, Netzwerk oder Protokolle hinzu.
+2. **Typisierte, redigierte FFI-Grenze:**
+   - Stelle in `core/subrosa-core/src/api.rs` nur die nötigsten DTOs und Aktionen bereit.
+   - Seeds, Passwörter und `.onion`-Adressen dürfen die FFI-Grenze nie überqueren und nie in Fehlermeldungen oder Logs auftauchen.
+3. **Strenge Rust-Regeln (`Cargo.toml`):**
+   - `unsafe_code = "deny"` für allen handgeschriebenen Rust-Code (`frb_generated` ist in `lib.rs` isoliert).
    - `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`.
-4. **Strict UI & Bundle OpSec Naming:**
-   - Never use `tor`, `onion`, `crypto`, `secret`, or `vault` in user-visible Flutter UI labels/dialogs, app names, bundle IDs, or macOS Runner Swift/Plist strings.
-5. **Text-Only Scope:**
-   - Subrosa is intentionally restricted to plain text messages and encrypted control/receipt envelopes. Do not introduce file/image/audio attachments, rich media parsers, link previews, or WebViews.
+4. **Neutrale Benennung in Oberfläche und App-Paket:**
+   - Verwende `tor`, `onion`, `crypto`, `secret` oder `vault` niemals in sichtbaren Texten der Flutter-Oberfläche, im App-Namen, in Bundle-IDs oder in Swift-/Plist-Texten des macOS-Runners.
+5. **Nur Text:**
+   - Subrosa ist bewusst auf Textnachrichten sowie verschlüsselte Steuer- und Quittungsnachrichten beschränkt. Keine Datei-, Bild- oder Audioanhänge, keine Parser für Rich Media, keine Link-Vorschauen und keine WebViews.
+6. **Protokolländerungen:**
+   - Änderungen an Wire-Format, `DeviceCert` oder Datenbankschema bekommen eine neue Version bzw. Migration und einen Hinweis in den Release-Notes, wenn bestehende Kontakte neu verbunden werden müssen.
 
 ---
 
-## Mandatory Verification Gates
+## Pflichtprüfungen
 
-Run all checks locally before opening a pull request:
+Führe vor einem Pull Request alle Prüfungen lokal aus:
 
 ```zsh
-# Rust lints & unit tests
+# Rust-Lints und Tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit
 
-# Flutter analysis, widget tests & OpSec word check
+# Flutter-Analyse, Widget-Tests und Prüfung auf verbotene Begriffe
 cd app
 flutter analyze
 flutter test
@@ -48,7 +50,7 @@ grep -rniE '\b(tor|onion|crypto|secret|vault)\b' \
   app/macos/Runner/MainFlutterWindow.swift && exit 1 || true
 ```
 
-If you modify `core/subrosa-core/src/api.rs`, regenerate the FFI bindings and commit both Rust and Dart generated files:
+Wenn du die Signaturen in `core/subrosa-core/src/api.rs` änderst, erzeuge die FFI-Bindings neu und committe die generierten Rust- und Dart-Dateien gemeinsam:
 
 ```zsh
 flutter_rust_bridge_codegen generate --config-file flutter_rust_bridge.yaml

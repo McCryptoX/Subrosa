@@ -1,6 +1,6 @@
 # Subrosa — Monorepo- & Systemarchitektur (`ARCHITECTURE.md`)
 
-> **Status:** Revision 4.1 — Dokumentiert den vollständig umgesetzten Stack (**Targeting CNSA 2.0 & BSI TR-02102-1 Hybrid**) inklusive `Migration 0001–0004`, Two-Tier-Keys, QR-fähigen `189`-Zeichen-Einladungen (`subrosa://inv2/...`), grobem 40-KiB-Bucket-Padding mit `0..=2 × 4 KiB` CSPRNG-Jitter, rotierbaren äußeren PQ-Transportschlüsseln (`TransportKeyUpdate`), `*.subrosa-backup` + stiller Re-Sync, 3+-Personen-MLS-Gruppenchats, Zustell-/Lesebestätigungen, CGNAT-Keepalive sowie macOS Keychain- & Menüleisten-Integration.
+> **Status:** Revision 4.1 — Dokumentiert den vollständig umgesetzten Stack (**Targeting CNSA 2.0 & BSI TR-02102-1 Hybrid**) inklusive `Migration 0001–0006`, Two-Tier-Keys mit `DeviceCert` v3, QR-fähigen `189`-Zeichen-Einladungen (`subrosa://inv2/...`), grobem 40-KiB-Bucket-Padding mit `0..=2 × 4 KiB` CSPRNG-Jitter, rotierbaren äußeren PQ-Transportschlüsseln (`TransportKeyUpdate`), `*.subrosa-backup` + stiller Re-Sync, 3+-Personen-MLS-Gruppenchats, Zustell-/Lesebestätigungen, CGNAT-Keepalive sowie macOS Keychain- & Menüleisten-Integration.
 
 ---
 
@@ -8,21 +8,24 @@
 
 ```text
 Subrosa/
-├── README.md                          # Ausführliche englischsprachige Projekt-Übersicht für GitHub
+├── README.md                          # Projekt-Übersicht für GitHub (deutsch)
 ├── CONTRIBUTING.md                    # Beitrags-, Architektur- & OpSec-Richtlinien
 ├── LICENSE-MIT / LICENSE-APACHE       # Dual-Lizenz (MIT OR Apache-2.0)
 ├── Cargo.toml                         # Workspace (Edition 2024, Rust ≥ 1.92, unsafe_code = "deny")
 ├── Cargo.lock                         # Gepinnte Abhängigkeiten
 ├── .cargo/audit.toml                  # 3 dokumentierte transitive Advisory-Ausnahmen
 ├── .gitignore                         # Ignoriert target/, dist/, lokale DBs, Arti-State & Keys
-├── .github/workflows/ci.yml           # Automatisierte CI für Clippy, Rust-Tests, Audit, Flutter & OpSec
+├── .github/workflows/
+│   ├── ci.yml                         # Automatisierte CI für Clippy, Rust-Tests, Audit, Flutter & OpSec
+│   ├── release-macos.yml              # Notarisierter macOS-Release aus einem Versions-Tag
+│   └── build-windows.yml              # Windows-x64-Installer
 ├── flutter_rust_bridge.yaml           # FRB v2 Codegen-Konfiguration
 ├── core/
 │   └── subrosa-core/                  # 100 % Krypto-, MLS-, Transport-, Queue- & DB-Logik (Rust)
 │       ├── Cargo.toml                 # Live-geprüfte Crate-Versionen (static liblzma + sqlcipher)
 │       ├── migrations/
-│       │   ├── 0001_initial.sql                   # Basis-Schema (Konten, Kontakte, Gruppen, 4-KB-Queue)
-│       │   ├── 0002_identity_cert_and_backup.sql  # Root-Key, DeviceCert v2, Einmal-Einladungen, Fork-Pause
+│       │   ├── 0001_initial.sql                   # Basis-Schema (Konten, Kontakte, Gruppen, Offline-Queue)
+│       │   ├── 0002_identity_cert_and_backup.sql  # Root-Key, Geräte-Zertifikat, Einmal-Einladungen, Fork-Pause
 │       │   ├── 0003_contact_device_cert.sql       # Persistierte Peer-DeviceCert-Prüfung
 │       │   ├── 0004_message_receipts.sql          # Zustell-/Lesebestätigungen & Datenschutz-Schalter
 │       │   ├── 0005_delivery_and_invite_status.sql # Zustellstatus & widerrufbare Einladungen
@@ -38,7 +41,7 @@ Subrosa/
 │           ├── identity.rs            # Hybrider Ed25519 + ML-DSA-87 Root-Key, DeviceCert v3, inv2-QR-Invites
 │           ├── backup.rs              # Verschlüsselte *.subrosa-backup-Container (Argon2id + AES-256-GCM)
 │           ├── storage.rs             # SQLCipher AES-256 (HMAC_SHA512) + OpenMLS Provider auf 1 Connection
-│           ├── mls.rs                 # OpenMLS PQ (0x0906), Tie-Breaker, Leader-Cooldown & Fork-Policy
+│           ├── mls.rs                 # OpenMLS PQ (0x0906), zertifikatsgebundene Leafs, Fork-Erkennung, Tie-Breaker-Primitiven
 │           ├── transport.rs           # Arti 0.49, v3 Onion Service, subrosa-pt, HTTP CONNECT, CGNAT-Keepalive
 │           ├── queue.rs               # Persistente Offline-Queue + Non-Blocking Batching + Delivery-ACK
 │           ├── engine.rs              # Orchestrierung (1:1, Gruppen, Löschung, Quittungen, Re-Sync)
@@ -55,12 +58,13 @@ Subrosa/
 │   └── lib/
 │       ├── main.dart                  # Einstiegspunkt, Dark-Theme, Profilpfad-Auflösung
 │       ├── desktop_shell.dart         # MethodChannel-Anbindung an macOS Keychain & Menüleiste
-│       ├── rust_loader.dart           # Portables Laden von Contents/Frameworks/libsubrosa_core.dylib
+│       ├── rust_loader.dart           # Lädt libsubrosa_core.dylib (macOS) bzw. subrosa_core.dll (Windows)
 │       ├── bridge/                    # Generierte Dart-Bindings (flutter_rust_bridge)
 │       ├── screens/                   # unlock_screen.dart, home_screen.dart
 │       └── widgets/                   # dialogs.dart, connection_monitor_dialog.dart
 ├── scripts/
-│   └── build_macos_adhoc.sh           # Release-Build, otool-Portabilitätscheck, Ad-hoc-Codesign & ZIP
+│   ├── build_macos_adhoc.sh           # Release-Build, otool-Portabilitätscheck, Ad-hoc-Codesign & ZIP
+│   └── subrosa-windows.iss            # Inno-Setup-Skript für den Windows-Installer
 ├── dist/                              # Lokale Build-Ausgabe (`Subrosa-macos-arm64.zip`, gitignored)
 └── docs/
     ├── SECURITY.md                    # Sicherheitsarchitektur, Zero-Metadata, Backup & P0–P3-ADRs
@@ -83,7 +87,7 @@ Subrosa/
 
 ---
 
-## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0004`)
+## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0006`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
    - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
@@ -95,6 +99,10 @@ Subrosa/
 3. **`0004_message_receipts.sql` (Zustell- & Lesebestätigungen):**
    - Zeitstempel `delivered_at`, `read_at` und `receipt_sent_at` auf `messages` sowie Datenschutz-Flag `read_receipts_enabled` auf `local_account`.
    - Verschlüsselte `WireEnvelope::ReadReceipt` innerhalb der aktiven MLS-Gruppe, klickbarer Dialog **Nachrichtenstatus** (`Gesehen`, `Zugestellt`, `Gesendet`) und reziproker Schalter **Lesebestätigungen senden**.
+4. **`0005_delivery_and_invite_status.sql` (Zustellung & Einladungen):**
+   - Digest eingehender Frames gegen doppelte Zustellung und `revoked_at` für zurückgezogene Einladungen.
+5. **`0006_device_mls_signature_key.sql` (DeviceCert v3):**
+   - Speichert den öffentlichen Teil des stabilen MLS-Signaturschlüssels pro Gerät. `DeviceCert` v3 verweist per Hash darauf; jedes MLS-Leaf muss dazu passen.
 
 ---
 
@@ -104,7 +112,7 @@ Subrosa/
 | :--- | :--- | :--- |
 | **Phase 1 (abgeschlossen)** | — | Monorepo, `subrosa-core` (MLS PQ + ML-KEM-1024 + Arti + HTTP-CONNECT-Proxy + Bridges + SQLCipher), Live-Tor-E2E-Tests (`2/2`), dünne macOS Flutter-App + ad-hoc Signatur (`Subrosa.app` + ZIP, `0` Homebrew-Deps). |
 | **Phase 1.5 (abgeschlossen)** | — | 1. **Arti & PT Watchdog + Reachability-State-Machine** inkl. CGNAT-/Mobilfunk-Keepalive & Live-Schaltkreis-Monitor.<br>2. **Migration `0002–0004` + Two-Tier Hybrid-Keys (`Ed25519 + ML-DSA-87`) & `DeviceCert` v2.**<br>3. **Einmal-Einladungen** mit separatem rotierendem Invite-HS, `invite_secret`, TTL & stillem Verwerfen.<br>4. **Backup (`*.subrosa-backup`) + Stiller Re-Sync** (inkl. automatisiertem Roundtrip-Test).<br>5. **3+-Personen-Gruppenchats**, saubere Kontakt-/Chat-Löschung, sichere Fork-Regel (`paused_membership_changed`), BSI-TR-02102-1-Härtung (`was_contributory()`, `HMAC_SHA512`), Zustell-/Lesebestätigungen sowie macOS Keychain & Menüleisten-Hintergrundbetrieb. |
-| **Phase 2A (Härte- & Chaos-Gates)** | **P0** | 1. **Deterministische MLS-Chaos-/Partition-Simulation** (`tests/mls_chaos.rs`: 200 Seeds für Tie-Breaker/`Remove`-Wins/Leader-Election, echte PQ-Split-Brain-Simulation und Konvergenz über zwölf Seeds nach verzögerter Commit-Zustellung, 3-Parteien-Engine Re-Order/Drop/Duplicate/Corrupt sowie verzögerte Commits / lange Offline-Queues / `paused_membership_changed`-Bursts + `out_of_order_tolerance = 64` & `max_past_epochs = 3` **umgesetzt**).<br>2. **QR-fähige `189`-Zeichen-Einladungen (`subrosa://inv2/...`), `{40, 44, 48} KiB` Grundklasse & Live-Rotation äußerer PQ-Transportschlüssel (`TransportKeyUpdate`)** (**umgesetzt**).<br>3. **24–72h Arti-Soak-Tests** hinter echten `WebTunnel`-/`obfs4`-Bridges & authentifizierten HTTP-CONNECT-Proxys.<br>4. **`criterion`-Benchmarks, ACVP/KAT-Vektoren, `cargo-fuzz`, reproduzierbare Builds (`minisign` + Sigstore) & Upgrade auf `openmls 0.10.0` final.** |
+| **Phase 2A (Härte- & Chaos-Gates)** | **P0** | 1. **Deterministische MLS-Chaos-/Partition-Simulation** (`tests/mls_chaos.rs`: 200 Seeds für Tie-Breaker/`Remove`-Wins/Leader-Election, echte PQ-Split-Brain-Simulation und Konvergenz über zwölf Seeds nach verzögerter Commit-Zustellung, 3-Parteien-Engine Re-Order/Drop/Duplicate/Corrupt sowie verzögerte Commits / lange Offline-Queues / `paused_membership_changed`-Bursts + `out_of_order_tolerance = 64` & `max_past_epochs = 3` **umgesetzt**).<br>2. **QR-fähige `189`-Zeichen-Einladungen (`subrosa://inv2/...`), `{40, 44, 48} KiB` Grundklasse & Live-Rotation äußerer PQ-Transportschlüssel (`TransportKeyUpdate`)** (**umgesetzt**).<br>3. **24–72h Arti-Soak-Tests** hinter echten `WebTunnel`-/`obfs4`-Bridges & authentifizierten HTTP-CONNECT-Proxys.<br>4. **`criterion`-Benchmarks, ACVP/KAT-Vektoren, `cargo-fuzz`, reproduzierbare Builds + `minisign` & Upgrade auf `openmls 0.10.0` final.** (Sigstore-Provenance und Notarisierung für macOS sind umgesetzt.)<br>5. **Sicherheits-Review Dezember 2026 (umgesetzt):** `DeviceCert` v3 mit gebundenem MLS-Schlüssel, Gruppen-Resync nach Restore über genau ein committendes Mitglied, 30-stellige Sicherheitsnummer, Begrenzung paralleler Eingangs-Streams.<br>6. **Offen:** Tie-Breaker-, Leader- und Remove-Wins-Primitiven aus `mls.rs` in die Live-Verarbeitung einbinden (automatische Wiedervereinigung von Forks). |
 | **Phase 2B (Hardware-Keystores, Multi-Device & Mobile)** | **P1 / P2** | 1. **Dual-Factor Hardware-Keystores** (`AppleSecureEnclaveProvider`, `AndroidStrongBoxProvider`, `WindowsTpmProvider`).<br>2. **Multi-Device-Pairing** (Einmal-QR + 6-stelliges SAS + Re-Auth) & gezielter Gerätewiderruf.<br>3. **iOS & Android Builds:** In-Process-Go-Library für `lyrebird` (`c-archive`), Foreground-/Background-Refresh-Sync (ehrlich ohne Push-Server-Falschversprechen). |
 
 ### Notarisierte macOS-Releases
