@@ -86,11 +86,11 @@ Open the installer and then select **Subrosa** in the Start menu. The installer 
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Zero-Metadata Identities** | 100% offline key generation, rotatable invite Onion listener, QR-ready **189-character `subrosa://inv2/...` single-use invites** (with ephemeral PQ `KeyPackage` retrieval), silent drops, and 8-digit / 4-emoji verification codes. |
+| **Zero-Metadata Identities** | 100% offline key generation, rotatable invite Onion listener, QR-ready **189-character `subrosa://inv2/...` single-use invites** (with ephemeral PQ `KeyPackage` retrieval), silent drops, and a 30-digit safety number (with a 4-emoji quick preview). |
 | **Serverless 1:1 & Group Chats** | Full-mesh RFC 9420 MLS supporting 1:1 and 3+ participant groups with deterministic conflict resolution, leader cooldowns, and safe membership-change prompts. |
 | **E2EE Delivery & Read Receipts** | Interactive checkmarks (`✓`, `✓✓`, blue `✓✓`), click-to-open **Nachrichtenstatus** timestamps (*Gesehen*, *Zugestellt*, *Gesendet*), and Signal/Threema-style privacy toggle. |
 | **Clean Deletion** | Atomic local SQLCipher deletion of messages, queue entries, contact records, and MLS group state, rejecting future frames from deleted peers. |
-| **Two-Tier Keys & Silent Re-Sync** | Hybrid `Ed25519 + ML-DSA-87` Root Key + `DeviceCert` v2, encrypted `*.subrosa-backup` containers, and automatic silent peer re-sync preserving `verified` trust. |
+| **Two-Tier Keys & Silent Re-Sync** | Hybrid `Ed25519 + ML-DSA-87` Root Key + `DeviceCert` v3 (binds the device MLS signature key), encrypted `*.subrosa-backup` containers, and automatic silent peer re-sync preserving `verified` trust. |
 | **Resilient Overlay Transport** | Embedded Arti `0.49.0`, CGNAT/cellular keepalive recovery, authenticated HTTP CONNECT proxy support, pluggable bridges (`WebTunnel`, `obfs4`, `Snowflake`), and live circuit monitor. |
 | **macOS Desktop & OpSec** | Keychain auto-unlock, live animated menu bar `NSStatusItem` with unread badge, and CI-enforced UI/Runner naming hygiene. |
 
@@ -123,8 +123,8 @@ flowchart TB
         API["api.rs<br/>Non-Blocking Lock Handoff"]
         Engine["engine.rs<br/>Invites, Messaging, Receipts, Re-Sync"]
         MLS["mls.rs (OpenMLS PQ 0x0906)<br/>Tie-Breaker &amp; Safe Fork Policy"]
-        Crypto["crypto.rs<br/>ML-KEM-1024 + X25519, AES-256-GCM, 16–24 KB Bucket Padding"]
-        Identity["identity.rs &amp; backup.rs<br/>Ed25519 + ML-DSA-87 Root Keys, DeviceCert v2, Backups"]
+        Crypto["crypto.rs<br/>ML-KEM-1024 + X25519, AES-256-GCM, 40 KiB Buckets + 0–2 × 4 KiB Jitter"]
+        Identity["identity.rs &amp; backup.rs<br/>Ed25519 + ML-DSA-87 Root Keys, DeviceCert v3, Backups"]
         Queue["queue.rs &amp; storage.rs<br/>4 KB Offline Queue &amp; SQLCipher + OpenMLS SQLite"]
         Transport["transport.rs<br/>Arti 0.49 Tor v3, CGNAT Keepalive, Bridges, HTTP Proxy"]
     end
@@ -158,7 +158,7 @@ Targeting **NSA CNSA 2.0** (algorithms) combined with **BSI TR-02102-1 (2026-01)
 | :--- | :--- | :--- |
 | **Outer Hybrid KEM** | CNSA 2.0 + BSI Hybrid | Per-frame sender-ephemeral `ML-KEM-1024` (FIPS 203) + `X25519` (RFC 7748 with `was_contributory()` check) + `HKDF-SHA512`; recipient device keys support live authenticated rotation (`WireEnvelope::TransportKeyUpdate`) while message contents & sender/timestamp metadata (`MlsApplicationPayload` v2) are sealed inside the ratcheted MLS layer |
 | **Group Ratchet & PFS/PCS** | RFC 9420 MLS + Experimental PQ Draft | `MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87` (`0x0906` — experimental IETF `draft-ietf-mls-pq-ciphersuites` codepoint, not yet finalized by IANA) via OpenMLS + Libcrux (`out_of_order_tolerance = 64`, `max_past_epochs = 3`) |
-| **Hybrid Root & Cert Signatures** | BSI Hybrid + FIPS 204 | Dual signature `Ed25519 + ML-DSA-87` required on `RootIdentityKey` & `DeviceCert` v2 (`2,624 B` pubkey) |
+| **Hybrid Root & Cert Signatures** | BSI Hybrid + FIPS 204 | Dual signature `Ed25519 + ML-DSA-87` required on `RootIdentityKey` & `DeviceCert` v3 (`2,624 B` pubkey); every MLS leaf must carry the signature key its `DeviceCert` commits to |
 | **Authenticated Encryption** | 256-bit AEAD | `AES-256-GCM` with CSPRNG 96-bit nonces, 128-bit tags, and full header AAD |
 | **Traffic Analysis Shaping** | Coarse Bucket + CSPRNG Jitter | **40 KiB buckets with 0–2 random 4 KiB blocks.** Measured receipts, standard texts, ordinary commits and 1:1 invite acceptance use `{40, 44, 48} KiB`. Larger group handshakes can use larger buckets. |
 | **Database at Rest** | Encrypted Local Store | `SQLCipher` (`AES-256-CBC`, pinned `HMAC_SHA512` & `PBKDF2_HMAC_SHA512`, `secure_delete = ON`) |

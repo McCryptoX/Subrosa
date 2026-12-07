@@ -1,6 +1,6 @@
 # Subrosa — Monorepo- & Systemarchitektur (`ARCHITECTURE.md`)
 
-> **Status:** Revision 4.1 — Dokumentiert den vollständig umgesetzten Stack (**Targeting CNSA 2.0 & BSI TR-02102-1 Hybrid**) inklusive `Migration 0001–0004`, Two-Tier-Keys, QR-fähigen `189`-Zeichen-Einladungen (`subrosa://inv2/...`), grobem `16–24 KB` Bucket-Padding mit CSPRNG-Jitter, rotierbaren äußeren PQ-Transportschlüsseln (`TransportKeyUpdate`), `*.subrosa-backup` + stiller Re-Sync, 3+-Personen-MLS-Gruppenchats, Zustell-/Lesebestätigungen, CGNAT-Keepalive sowie macOS Keychain- & Menüleisten-Integration.
+> **Status:** Revision 4.1 — Dokumentiert den vollständig umgesetzten Stack (**Targeting CNSA 2.0 & BSI TR-02102-1 Hybrid**) inklusive `Migration 0001–0004`, Two-Tier-Keys, QR-fähigen `189`-Zeichen-Einladungen (`subrosa://inv2/...`), grobem 40-KiB-Bucket-Padding mit `0..=2 × 4 KiB` CSPRNG-Jitter, rotierbaren äußeren PQ-Transportschlüsseln (`TransportKeyUpdate`), `*.subrosa-backup` + stiller Re-Sync, 3+-Personen-MLS-Gruppenchats, Zustell-/Lesebestätigungen, CGNAT-Keepalive sowie macOS Keychain- & Menüleisten-Integration.
 
 ---
 
@@ -24,7 +24,9 @@ Subrosa/
 │       │   ├── 0001_initial.sql                   # Basis-Schema (Konten, Kontakte, Gruppen, 4-KB-Queue)
 │       │   ├── 0002_identity_cert_and_backup.sql  # Root-Key, DeviceCert v2, Einmal-Einladungen, Fork-Pause
 │       │   ├── 0003_contact_device_cert.sql       # Persistierte Peer-DeviceCert-Prüfung
-│       │   └── 0004_message_receipts.sql          # Zustell-/Lesebestätigungen & Datenschutz-Schalter
+│       │   ├── 0004_message_receipts.sql          # Zustell-/Lesebestätigungen & Datenschutz-Schalter
+│       │   ├── 0005_delivery_and_invite_status.sql # Zustellstatus & widerrufbare Einladungen
+│       │   └── 0006_device_mls_signature_key.sql  # Stabiler MLS-Signaturschlüssel pro Gerät (DeviceCert v3)
 │       ├── tests/
 │       │   ├── mls_chaos.rs           # Deterministische MLS-Chaos-, 200-Seed- & Split-Brain-Tests
 │       │   └── tor_e2e.rs             # Live-Tor-E2E-Tests (direkt & hinter HTTP-CONNECT-Proxy)
@@ -32,8 +34,8 @@ Subrosa/
 │           ├── lib.rs                 # Modul-Exporte + isolierter #[allow]-Wrapper für frb_generated
 │           ├── error.rs               # Redaktierte, typsichere Fehler (SubrosaError)
 │           ├── keystore.rs            # KeyStoreProvider-Trait, Argon2id (Phase 1), HW-Stubs (Phase 2)
-│           ├── crypto.rs              # ML-KEM-1024 + X25519 Hybrid, 16–24 KB Bucket-Padding + Jitter
-│           ├── identity.rs            # Hybrider Ed25519 + ML-DSA-87 Root-Key, DeviceCert v2, inv2-QR-Invites
+│           ├── crypto.rs              # ML-KEM-1024 + X25519 Hybrid, 40-KiB-Bucket-Padding + Jitter
+│           ├── identity.rs            # Hybrider Ed25519 + ML-DSA-87 Root-Key, DeviceCert v3, inv2-QR-Invites
 │           ├── backup.rs              # Verschlüsselte *.subrosa-backup-Container (Argon2id + AES-256-GCM)
 │           ├── storage.rs             # SQLCipher AES-256 (HMAC_SHA512) + OpenMLS Provider auf 1 Connection
 │           ├── mls.rs                 # OpenMLS PQ (0x0906), Tie-Breaker, Leader-Cooldown & Fork-Policy
@@ -84,7 +86,7 @@ Subrosa/
 ## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0004`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
-   - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v2-Schlüsseln.
+   - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
    - `contacts.local_alias` (lokale Spitznamen) und `contacts.last_device_cert_seq` (Replay-/Downgrade-Schutz beim stillen Re-Sync).
    - `one_time_invites` (rotierbarer Einladungs-Listener `invite-hs-<gen>`, domänengetrennter SHA-512-Hash des `invite_secret`, TTL, atomarer Verbrauch, stilles Verwerfen bei ungültigen Frames).
    - Erweiterte Nachrichten-Stati (`paused_membership_changed`, `system_notice`) für sichere MLS-Fork-Resolution.
