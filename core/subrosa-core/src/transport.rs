@@ -7,12 +7,15 @@
 //! - Redacted `Debug` output so `.onion` handles and proxy credentials never appear in logs.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, LazyLock, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -752,10 +755,294 @@ pub enum InviteStreamReply {
 pub type InviteStreamExchange = (Vec<u8>, oneshot::Sender<InviteStreamReply>);
 
 struct ActiveInviteService {
-    onion_service: Arc<RunningOnionService>,
+    nickname: String,
+    service: Arc<PersistentService>,
     endpoint: EndpointHandle,
     listener_task: JoinHandle<()>,
     status_watcher_task: JoinHandle<()>,
+}
+
+type RendRequestStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = tor_hsservice::StreamRequest> + Send>>;
+
+type RequestRoute = Option<(u64, mpsc::Sender<tor_hsservice::StreamRequest>)>;
+
+/// Onion service kept for the lifetime of the process.
+///
+/// Arti keeps an onion service's on-disk lock (and its tasks) after the handle is dropped, so
+/// launching the same nickname again in this process fails. A transport restart therefore
+/// re-attaches to the running service instead of relaunching it.
+struct PersistentService {
+    onion_service: Arc<RunningOnionService>,
+    endpoint: EndpointHandle,
+    route: Arc<std::sync::Mutex<RequestRoute>>,
+    _forwarder: JoinHandle<()>,
+}
+
+impl PersistentService {
+    fn new(onion_service: Arc<RunningOnionService>, requests: RendRequestStream) -> Result<Self> {
+        let hs_id = onion_service
+            .onion_address()
+            .ok_or_else(|| SubrosaError::Transport("missing onion address".into()))?;
+        let endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
+        let route = Arc::new(std::sync::Mutex::new(None));
+        let forward_route: Arc<std::sync::Mutex<RequestRoute>> = Arc::clone(&route);
+        let forwarder = tokio::spawn(async move {
+            let mut requests = requests;
+            while let Some(request) = requests.next().await {
+                let target = lock_unpoisoned(&forward_route)
+                    .as_ref()
+                    .map(|(_, tx)| tx.clone());
+                // Without an attached transport the request is dropped, which refuses the stream.
+                if let Some(tx) = target {
+                    let _ = tx.send(request).await;
+                }
+            }
+        });
+        Ok(Self {
+            onion_service,
+            endpoint,
+            route,
+            _forwarder: forwarder,
+        })
+    }
+
+    /// Routes all further requests to a new stream owned by the transport with `token`.
+    fn attach(
+        &self,
+        token: u64,
+    ) -> impl futures::Stream<Item = tor_hsservice::StreamRequest> + Unpin + Send + 'static {
+        let (tx, rx) = mpsc::channel(64);
+        *lock_unpoisoned(&self.route) = Some((token, tx));
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|request| (request, rx))
+        }))
+    }
+
+    /// Stops routing requests to the transport with `token`, unless a newer one took over.
+    fn detach(&self, token: u64) {
+        let mut route = lock_unpoisoned(&self.route);
+        if route.as_ref().is_some_and(|(owner, _)| *owner == token) {
+            *route = None;
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type ServiceRegistry = Arc<std::sync::Mutex<HashMap<String, Arc<PersistentService>>>>;
+
+/// Arti client shared by every transport started on the same state directory in this process.
+///
+/// Arti never releases the state-directory lock of a dropped client, so a second client would
+/// run read-only: bridges and onion services then fail to start. Restarts reconfigure this one.
+struct SharedNode {
+    client: Arc<TorClient<PreferredRuntime>>,
+    /// Proxy built into Arti's channel manager at creation; Arti cannot change it later.
+    direct_proxy: Option<String>,
+    adapter_proxy: Option<ProxyConfig>,
+    _proxy_adapter: Option<ProxyAdapterTask>,
+    services: ServiceRegistry,
+    active_token: Arc<AtomicU64>,
+}
+
+struct NodeHandle {
+    client: Arc<TorClient<PreferredRuntime>>,
+    services: ServiceRegistry,
+    active_token: Arc<AtomicU64>,
+}
+
+static SHARED_NODES: LazyLock<std::sync::Mutex<HashMap<PathBuf, SharedNode>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+static NEXT_TRANSPORT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Error text when a setting can only take effect after restarting the app.
+pub const RESTART_REQUIRED_PROXY: &str =
+    "app restart required: the proxy for direct connections is fixed until Subrosa restarts";
+
+fn proxy_fingerprint(proxy: Option<&ProxyConfig>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    proxy.map(|p| {
+        let password = p
+            .password
+            .as_ref()
+            .map(|pw| BASE64_STD.encode(Sha256::digest(pw.expose_secret().as_bytes())));
+        format!(
+            "{}|{}|{}|{}|{}",
+            p.scheme.trim().to_ascii_lowercase(),
+            p.host.trim().to_ascii_lowercase(),
+            p.port,
+            p.username.as_deref().unwrap_or_default(),
+            password.unwrap_or_default()
+        )
+    })
+}
+
+/// Returns the process-wide Arti client for `state_dir`, creating it on first use and
+/// reconfiguring it for `cfg` afterwards.
+async fn acquire_shared_node(
+    state_dir: &Path,
+    cache_dir: &Path,
+    cfg: &NetworkConfig,
+) -> Result<NodeHandle> {
+    let fingerprint = proxy_fingerprint(cfg.proxy.as_ref());
+    let existing = lock_unpoisoned(&SHARED_NODES).get(state_dir).map(|node| {
+        (
+            Arc::clone(&node.client),
+            node.direct_proxy.clone(),
+            node.adapter_proxy.clone(),
+            Arc::clone(&node.services),
+            Arc::clone(&node.active_token),
+        )
+    });
+
+    if let Some((client, direct_proxy, adapter_proxy, services, active_token)) = existing {
+        if cfg.mode == TransportMode::Direct && direct_proxy != fingerprint {
+            return Err(SubrosaError::Transport(RESTART_REQUIRED_PROXY.into()));
+        }
+        let mut effective = cfg.clone();
+        if cfg.mode == TransportMode::Direct && adapter_proxy.is_some() {
+            effective.proxy = adapter_proxy;
+        }
+        let arti_config = build_arti_config(state_dir, cache_dir, &effective)?;
+        client
+            .reconfigure(&arti_config, tor_config::Reconfigure::AllOrNothing)
+            .map_err(|e| SubrosaError::Transport(format!("reconfigure failed: {}", error_chain(&e))))?;
+        client.set_dormant(DormantMode::Normal);
+        return Ok(NodeHandle {
+            client,
+            services,
+            active_token,
+        });
+    }
+
+    let (effective_cfg, proxy_adapter) = if cfg.mode == TransportMode::Direct
+        && cfg
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.username.as_deref().is_some_and(|u| !u.is_empty()))
+    {
+        let upstream = cfg
+            .proxy
+            .as_ref()
+            .ok_or(SubrosaError::ProxyConfig("missing proxy config"))?;
+        let (adapter_addr, task) = start_loopback_http_auth_adapter(upstream).await?;
+        let mut adapted = cfg.clone();
+        adapted.proxy = Some(ProxyConfig {
+            scheme: "http".into(),
+            host: adapter_addr.ip().to_string(),
+            port: adapter_addr.port(),
+            username: None,
+            password: None,
+        });
+        (adapted, Some(ProxyAdapterTask(task)))
+    } else {
+        (cfg.clone(), None)
+    };
+    let adapter_proxy = proxy_adapter.as_ref().and(effective_cfg.proxy.clone());
+
+    let arti_config = build_arti_config(state_dir, cache_dir, &effective_cfg)?;
+    let client = TorClient::builder()
+        .config(arti_config)
+        .bootstrap_behavior(BootstrapBehavior::Manual)
+        .create_unbootstrapped_async()
+        .await
+        .map_err(|e| SubrosaError::Transport(format!("bootstrap failed: {}", error_chain(&e))))?;
+    let services: ServiceRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let active_token = Arc::new(AtomicU64::new(0));
+    lock_unpoisoned(&SHARED_NODES).insert(
+        state_dir.to_path_buf(),
+        SharedNode {
+            client: Arc::clone(&client),
+            direct_proxy: fingerprint,
+            adapter_proxy,
+            _proxy_adapter: proxy_adapter,
+            services: Arc::clone(&services),
+            active_token: Arc::clone(&active_token),
+        },
+    );
+    Ok(NodeHandle {
+        client,
+        services,
+        active_token,
+    })
+}
+
+/// Returns the running main onion service for `onion_seed`, launching it once per process.
+fn obtain_main_service(
+    client: &TorClient<PreferredRuntime>,
+    services: &ServiceRegistry,
+    hs_nickname: &str,
+    onion_seed: Option<[u8; 32]>,
+) -> Result<Arc<PersistentService>> {
+    let expected_ep = onion_seed
+        .as_ref()
+        .map(derive_onion_endpoint_from_seed)
+        .transpose()?;
+    let nickname_str = {
+        let registry = lock_unpoisoned(services);
+        let existing = match expected_ep {
+            Some(ref ep) => registry.values().find(|svc| &svc.endpoint == ep),
+            None => registry.get(hs_nickname),
+        };
+        if let Some(svc) = existing {
+            return Ok(Arc::clone(svc));
+        }
+        // A different identity (for example after a restore) cannot reuse the locked nickname.
+        if registry.contains_key(hs_nickname) {
+            format!("{hs_nickname}-{}", registry.len())
+        } else {
+            hs_nickname.to_owned()
+        }
+    };
+
+    let nickname = nickname_str
+        .parse()
+        .map_err(|_| SubrosaError::Transport("invalid onion service nickname".into()))?;
+    let hs_config = OnionServiceConfigBuilder::default()
+        .nickname(nickname)
+        .build()
+        .map_err(|e| SubrosaError::Transport(format!("onion service config error: {e}")))?;
+
+    let launch_failed =
+        |e: arti_client::Error| SubrosaError::Transport(format!("launch onion service failed: {}", error_chain(&e)));
+    let launched: Option<(Arc<RunningOnionService>, RendRequestStream)> =
+        if let Some(seed) = onion_seed {
+            let (hsid_kp, _) = derive_onion_keypair_from_seed(&seed)?;
+            // If the keystore already holds this nickname from an earlier run, fall back to a
+            // normal launch and verify the launched address below.
+            match client.launch_onion_service_with_hsid(hs_config.clone(), hsid_kp) {
+                Ok(launched) => launched.map(|(svc, reqs)| {
+                    (svc, Box::pin(handle_rend_requests(reqs)) as RendRequestStream)
+                }),
+                Err(_) => client
+                    .launch_onion_service(hs_config)
+                    .map_err(launch_failed)?
+                    .map(|(svc, reqs)| {
+                        (svc, Box::pin(handle_rend_requests(reqs)) as RendRequestStream)
+                    }),
+            }
+        } else {
+            client
+                .launch_onion_service(hs_config)
+                .map_err(launch_failed)?
+                .map(|(svc, reqs)| (svc, Box::pin(handle_rend_requests(reqs)) as RendRequestStream))
+        };
+    let Some((svc, requests)) = launched else {
+        return Err(SubrosaError::Transport("onion service disabled".into()));
+    };
+    let service = PersistentService::new(svc, requests)?;
+    if expected_ep.as_ref().is_some_and(|ep| ep != &service.endpoint) {
+        return Err(SubrosaError::Transport(
+            "launched onion address does not match restored identity seed".into(),
+        ));
+    }
+    let service = Arc::new(service);
+    lock_unpoisoned(services).insert(nickname_str, Arc::clone(&service));
+    Ok(service)
 }
 
 /// Derives a deterministic Arti `HsIdKeypair` and v3 `.onion` endpoint from a 32-byte identity seed.
@@ -786,14 +1073,16 @@ pub fn derive_onion_endpoint_from_seed(seed: &[u8; 32]) -> Result<EndpointHandle
 /// Live Arti transport node hosting a v3 Onion Service and opening outbound `.onion` streams.
 pub struct SubrosaTransport {
     client: Arc<TorClient<PreferredRuntime>>,
-    onion_service: Arc<RunningOnionService>,
+    main_service: Arc<PersistentService>,
+    services: ServiceRegistry,
+    token: u64,
+    active_token: Arc<AtomicU64>,
     local_endpoint: EndpointHandle,
     telemetry: SharedTelemetry,
     listener_task: JoinHandle<()>,
     status_watcher_task: JoinHandle<()>,
     path_paused: Arc<AtomicBool>,
     keepalive_task: JoinHandle<()>,
-    _proxy_adapter_task: Option<ProxyAdapterTask>,
     invite_service: Mutex<Option<ActiveInviteService>>,
 }
 
@@ -818,12 +1107,18 @@ impl Drop for SubrosaTransport {
         self.listener_task.abort();
         self.status_watcher_task.abort();
         self.keepalive_task.abort();
+        self.main_service.detach(self.token);
         if let Ok(mut guard) = self.invite_service.try_lock()
             && let Some(active) = guard.take()
         {
             active.listener_task.abort();
             active.status_watcher_task.abort();
-            drop(active.onion_service);
+            active.service.detach(self.token);
+        }
+        // The shared client outlives this transport; keep it quiet until the next start,
+        // unless a newer transport already took it over.
+        if self.active_token.load(Ordering::SeqCst) == self.token {
+            self.client.set_dormant(DormantMode::Soft);
         }
     }
 }
@@ -931,41 +1226,19 @@ impl SubrosaTransport {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
 
-        let (effective_cfg, proxy_adapter_task) = if cfg.mode == TransportMode::Direct
-            && cfg
-                .proxy
-                .as_ref()
-                .is_some_and(|p| p.username.as_deref().is_some_and(|u| !u.is_empty()))
-        {
-            let upstream = cfg
-                .proxy
-                .as_ref()
-                .ok_or(SubrosaError::ProxyConfig("missing proxy config"))?;
-            let (adapter_addr, task) = start_loopback_http_auth_adapter(upstream).await?;
-            let mut adapted = cfg.clone();
-            adapted.proxy = Some(ProxyConfig {
-                scheme: "http".into(),
-                host: adapter_addr.ip().to_string(),
-                port: adapter_addr.port(),
-                username: None,
-                password: None,
-            });
-            (adapted, Some(ProxyAdapterTask(task)))
-        } else {
-            (cfg.clone(), None)
-        };
-
-        let tor_config = build_arti_config(state_dir, cache_dir, &effective_cfg)?;
-        let client = TorClient::builder()
-            .config(tor_config)
-            .bootstrap_behavior(BootstrapBehavior::Manual)
-            .create_unbootstrapped_async()
-            .await
-            .map_err(|e| SubrosaError::Transport(format!("bootstrap failed: {e}")))?;
+        let NodeHandle {
+            client,
+            services,
+            active_token,
+        } = acquire_shared_node(state_dir, cache_dir, cfg).await?;
+        let token = NEXT_TRANSPORT_TOKEN.fetch_add(1, Ordering::SeqCst);
+        active_token.store(token, Ordering::SeqCst);
 
         tokio::select! {
             result = client.bootstrap() => {
-                result.map_err(|err| SubrosaError::Transport(format!("bootstrap failed: {err}")))?;
+                result.map_err(|err| {
+                    SubrosaError::Transport(format!("bootstrap failed: {}", error_chain(&err)))
+                })?;
             }
             () = watch_bootstrap_progress(&client, &telemetry) => {
                 return Err(SubrosaError::Transport("bootstrap status stream closed".into()));
@@ -981,63 +1254,8 @@ impl SubrosaTransport {
             guard.push_event("phase", "Netzwerkverbindung aufgebaut");
         }
 
-        let nickname = hs_nickname
-            .parse()
-            .map_err(|_| SubrosaError::Transport("invalid onion service nickname".into()))?;
-        let hs_config = OnionServiceConfigBuilder::default()
-            .nickname(nickname)
-            .build()
-            .map_err(|e| SubrosaError::Transport(format!("onion service config error: {e}")))?;
-
-        let (onion_service, rend_requests) = if let Some(seed) = onion_seed {
-            let (hsid_kp, expected_ep) = derive_onion_keypair_from_seed(&seed)?;
-            // If keystore already holds this nickname from an earlier run, fall back to normal launch
-            // and verify the launched address matches `expected_ep`.
-            let (svc, boxed_reqs): (
-                Arc<RunningOnionService>,
-                std::pin::Pin<Box<dyn futures::Stream<Item = _> + Send>>,
-            ) = match client.launch_onion_service_with_hsid(hs_config.clone(), hsid_kp) {
-                Ok(Some((svc, reqs))) => (svc, Box::pin(handle_rend_requests(reqs))),
-                Ok(None) => return Err(SubrosaError::Transport("onion service disabled".into())),
-                Err(_) => {
-                    let Some((svc, reqs)) = client
-                        .launch_onion_service(hs_config)
-                        .map_err(|e| {
-                            SubrosaError::Transport(format!("launch onion service failed: {e}"))
-                        })?
-                    else {
-                        return Err(SubrosaError::Transport("onion service disabled".into()));
-                    };
-                    (svc, Box::pin(handle_rend_requests(reqs)))
-                }
-            };
-            let actual_ep = svc
-                .onion_address()
-                .ok_or_else(|| SubrosaError::Transport("missing onion address".into()))?
-                .display_unredacted()
-                .to_string();
-            if EndpointHandle::parse(&actual_ep)? != expected_ep {
-                return Err(SubrosaError::Transport(
-                    "launched onion address does not match restored identity seed".into(),
-                ));
-            }
-            (svc, boxed_reqs)
-        } else {
-            let (svc, reqs) = client
-                .launch_onion_service(hs_config)
-                .map_err(|e| SubrosaError::Transport(format!("launch onion service failed: {e}")))?
-                .ok_or_else(|| SubrosaError::Transport("onion service disabled".into()))?;
-            (
-                svc,
-                Box::pin(handle_rend_requests(reqs))
-                    as std::pin::Pin<Box<dyn futures::Stream<Item = _> + Send>>,
-            )
-        };
-
-        let hs_id = onion_service
-            .onion_address()
-            .ok_or_else(|| SubrosaError::Transport("missing generated onion address".into()))?;
-        let local_endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
+        let main_service = obtain_main_service(&client, &services, hs_nickname, onion_seed)?;
+        let local_endpoint = main_service.endpoint.clone();
 
         {
             let mut status = telemetry.write().await;
@@ -1045,25 +1263,31 @@ impl SubrosaTransport {
             status.main_endpoint_since_unix = Some(current_unix_ts());
         }
         let status_watcher_task = spawn_endpoint_status_watcher(
-            &onion_service,
+            &main_service.onion_service,
             Arc::clone(&telemetry),
             EndpointRole::Main,
         );
-        let listener_task =
-            spawn_inbound_listener(rend_requests, incoming_tx, Arc::clone(&telemetry), false);
+        let listener_task = spawn_inbound_listener(
+            main_service.attach(token),
+            incoming_tx,
+            Arc::clone(&telemetry),
+            false,
+        );
         let path_paused = Arc::new(AtomicBool::new(false));
         let keepalive_task = spawn_cgnat_keepalive(Arc::clone(&client), Arc::clone(&path_paused));
 
         Ok(Self {
             client,
-            onion_service,
+            main_service,
+            services,
+            token,
+            active_token,
             local_endpoint,
             telemetry,
             listener_task,
             status_watcher_task,
             path_paused,
             keepalive_task,
-            _proxy_adapter_task: proxy_adapter_task,
             invite_service: Mutex::new(None),
         })
     }
@@ -1146,7 +1370,8 @@ impl SubrosaTransport {
             old.listener_task.abort();
             old.status_watcher_task.abort();
             let _ = old.status_watcher_task.await;
-            drop(old.onion_service);
+            old.service.detach(self.token);
+            lock_unpoisoned(&self.services).remove(&old.nickname);
         }
         self.telemetry.write().await.invite_endpoint_state = None;
         let (ex_tx, mut ex_rx) = mpsc::channel::<InviteStreamExchange>(32);
@@ -1174,35 +1399,47 @@ impl SubrosaTransport {
         incoming_invite_tx: mpsc::Sender<InviteStreamExchange>,
     ) -> Result<ActiveInviteService> {
         let nick_str = format!("subrosa-invite-{generation}");
-        let nickname = nick_str
-            .parse()
-            .map_err(|_| SubrosaError::Transport("invalid invite hs nickname".into()))?;
-        let hs_config = OnionServiceConfigBuilder::default()
-            .nickname(nickname)
-            .build()
-            .map_err(|e| SubrosaError::Transport(format!("invite hs config error: {e}")))?;
+        let existing = lock_unpoisoned(&self.services).get(&nick_str).cloned();
+        let service = if let Some(service) = existing {
+            service
+        } else {
+            let nickname = nick_str
+                .parse()
+                .map_err(|_| SubrosaError::Transport("invalid invite hs nickname".into()))?;
+            let hs_config = OnionServiceConfigBuilder::default()
+                .nickname(nickname)
+                .build()
+                .map_err(|e| SubrosaError::Transport(format!("invite hs config error: {e}")))?;
+            let (svc, rend_reqs) = self
+                .client
+                .launch_onion_service(hs_config)
+                .map_err(|e| {
+                    SubrosaError::Transport(format!("launch invite hs failed: {}", error_chain(&e)))
+                })?
+                .ok_or_else(|| SubrosaError::Transport("invite onion service disabled".into()))?;
+            let service = Arc::new(PersistentService::new(
+                svc,
+                Box::pin(handle_rend_requests(rend_reqs)),
+            )?);
+            lock_unpoisoned(&self.services).insert(nick_str.clone(), Arc::clone(&service));
+            service
+        };
+        let endpoint = service.endpoint.clone();
 
-        let (svc, rend_reqs) = self
-            .client
-            .launch_onion_service(hs_config)
-            .map_err(|e| SubrosaError::Transport(format!("launch invite hs failed: {e}")))?
-            .ok_or_else(|| SubrosaError::Transport("invite onion service disabled".into()))?;
-
-        let hs_id = svc
-            .onion_address()
-            .ok_or_else(|| SubrosaError::Transport("missing invite onion address".into()))?;
-        let endpoint = EndpointHandle::parse(&hs_id.display_unredacted().to_string())?;
-
-        let status_watcher_task =
-            spawn_endpoint_status_watcher(&svc, Arc::clone(&self.telemetry), EndpointRole::Invite);
+        let status_watcher_task = spawn_endpoint_status_watcher(
+            &service.onion_service,
+            Arc::clone(&self.telemetry),
+            EndpointRole::Invite,
+        );
         let listener_task = spawn_invite_exchange_listener(
-            Box::pin(handle_rend_requests(rend_reqs)),
+            service.attach(self.token),
             incoming_invite_tx,
             Arc::clone(&self.telemetry),
         );
 
         Ok(ActiveInviteService {
-            onion_service: svc,
+            nickname: nick_str,
+            service,
             endpoint,
             listener_task,
             status_watcher_task,
@@ -1232,7 +1469,7 @@ impl SubrosaTransport {
     /// # Errors
     /// Returns [`SubrosaError::Transport`] if the timeout expires before reaching reachable state.
     pub async fn wait_until_reachable(&self, timeout: Duration) -> Result<()> {
-        wait_for_service_reachable(&self.onion_service, timeout).await
+        wait_for_service_reachable(&self.main_service.onion_service, timeout).await
     }
 
     /// Waits until the dedicated invite Onion Service reaches a reachable state (published descriptor).
@@ -1244,7 +1481,7 @@ impl SubrosaTransport {
             let guard = self.invite_service.lock().await;
             guard
                 .as_ref()
-                .map(|active| Arc::clone(&active.onion_service))
+                .map(|active| Arc::clone(&active.service.onion_service))
         };
         let Some(svc) = svc else {
             return Err(SubrosaError::Transport(
@@ -1420,6 +1657,22 @@ fn spawn_cgnat_keepalive(
             }
         }
     })
+}
+
+/// Renders an error with all of its sources, because Arti's top-level messages such as
+/// "Problem with a pluggable transport" omit the actual cause.
+pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = cause.source();
+    }
+    out
 }
 
 fn map_hs_state(state: State, ever_published: bool) -> ReachabilityState {
@@ -1725,6 +1978,32 @@ mod tests {
 
         let sf_line = "Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/";
         assert!(parse_bridge_line(TransportMode::BridgeSnowflake, sf_line).is_ok());
+    }
+
+    #[test]
+    fn proxy_fingerprint_tracks_every_setting_without_exposing_the_password() {
+        let base = ProxyConfig {
+            scheme: "http".into(),
+            host: "Proxy.Firma.local".into(),
+            port: 3128,
+            username: Some("marco".into()),
+            password: Some(SecretString::from("geheim-123")),
+        };
+        let fingerprint = proxy_fingerprint(Some(&base)).unwrap_or_default();
+        assert!(!fingerprint.contains("geheim-123"));
+        assert_eq!(proxy_fingerprint(None), None);
+
+        let mut same_host_other_case = base.clone();
+        same_host_other_case.host = "proxy.firma.local ".into();
+        assert_eq!(proxy_fingerprint(Some(&same_host_other_case)), Some(fingerprint.clone()));
+
+        let mut other_password = base.clone();
+        other_password.password = Some(SecretString::from("anders"));
+        let mut other_port = base.clone();
+        other_port.port = 8080;
+        for changed in [other_password, other_port] {
+            assert_ne!(proxy_fingerprint(Some(&changed)), Some(fingerprint.clone()));
+        }
     }
 
     #[test]

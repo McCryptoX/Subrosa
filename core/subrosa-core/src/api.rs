@@ -844,11 +844,15 @@ async fn bootstrap_network_task(
             net.bg_tasks = bg_tasks;
         }
         Err(err) => {
+            let detail = transport_error_detail(&err);
             let user_err = sanitize_user_error(err);
             {
                 let mut tel = telemetry.write().await;
                 tel.blocked_hint = Some(user_err.clone());
                 tel.push_event("error", user_err.clone());
+                if let Some(detail) = detail {
+                    tel.push_event("error", format!("Technische Details: {detail}"));
+                }
             }
             let mut net = session().network.lock().await;
             if net.generation == generation {
@@ -1868,6 +1872,84 @@ const INVITE_PEER_UNREACHABLE: &str = "Die einladende Person ist gerade nicht er
 Einladungen lassen sich nur einlösen, solange ihre App geöffnet und verbunden ist. \
 Bitte später erneut versuchen – die Einladung bleibt bis zum Ablauf gültig.";
 
+fn is_pluggable_transport_error(lower: &str) -> bool {
+    lower.contains("pluggable transport")
+        || lower.contains("pt binary")
+        || lower.contains("pt launch")
+        || lower.contains("pt reported")
+        || lower.contains("pt violated")
+}
+
+/// Technical cause of a transport failure for the local event log and diagnostic report.
+/// Onion addresses are masked; Arti already redacts relay addresses and the home directory.
+fn transport_error_detail(err: &SubrosaError) -> Option<String> {
+    const MAX_CHARS: usize = 400;
+    let SubrosaError::Transport(detail) = err else {
+        return None;
+    };
+    let masked = detail
+        .split(' ')
+        .map(|word| {
+            let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+            if core.len() == 62 && core.get(56..).is_some_and(|tail| tail.eq_ignore_ascii_case(".onion")) {
+                word.replace(core, "[onion]")
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(masked.chars().take(MAX_CHARS).collect())
+}
+
+fn sanitize_transport_error(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("clock")
+        || lower.contains("skew")
+        || lower.contains("expired")
+        || lower.contains("not yet valid")
+    {
+        "Systemzeit prüfen: Uhrzeitabweichung verhindert den Verbindungsaufbau.".into()
+    } else if lower.contains("app restart required") {
+        "Die geänderte Proxy-Einstellung wird erst nach einem Neustart von Subrosa wirksam. Bitte die App beenden und wieder öffnen."
+            .into()
+    } else if lower.contains(".lock")
+        || lower.contains("locked")
+        || lower.contains("has the lock")
+        || lower.contains("in use")
+    {
+        "Netzwerk-Statusdatei ist noch belegt. Bitte Subrosa beenden und wieder öffnen."
+            .into()
+    } else if is_pluggable_transport_error(&lower) {
+        if lower.contains("couldn't execute pt binary")
+            || lower.contains("pt binary gone")
+            || lower.contains("pt launch timed out")
+        {
+            "Das Transport-Modul für Brücken (subrosa-pt) ließ sich nicht starten. Möglicherweise blockiert es ein Virenschutz oder eine IT-Richtlinie."
+                .into()
+        } else if lower.contains("proxy") {
+            "Das Transport-Modul für Brücken erreicht den Proxy nicht (Host, Port oder Zugangsdaten prüfen)."
+                .into()
+        } else {
+            "Das Transport-Modul für Brücken meldet einen Fehler (Brücken-Zeilen prüfen).".into()
+        }
+    } else if lower.contains("proxy") || lower.contains("407") {
+        "Proxy-Verbindung fehlgeschlagen (Host, Port oder Zugangsdaten prüfen).".into()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Zeitüberschreitung beim Verbindungsaufbau (bei blockiertem Netz ggf. Brücke aktivieren)."
+            .into()
+    } else if lower.contains("bootstrap")
+        || lower.contains("guard")
+        || lower.contains("directory")
+        || lower.contains("consensus")
+    {
+        "Netzwerk-Bootstrap fehlgeschlagen (Internetverbindung oder Brücken-Einstellungen prüfen)."
+            .into()
+    } else {
+        "Verbindungsaufbau über das Overlay-Netzwerk fehlgeschlagen.".into()
+    }
+}
+
 fn sanitize_user_error(err: SubrosaError) -> String {
     match err {
         SubrosaError::Crypto(msg) if msg.contains("root key mismatch") => {
@@ -1930,36 +2012,7 @@ fn sanitize_user_error(err: SubrosaError) -> String {
         SubrosaError::Storage(_) | SubrosaError::Queue(_) => {
             "Lokaler Speicherfehler (prüfen Sie Passwort, Zielordner und Speicherplatz).".into()
         }
-        SubrosaError::Transport(detail) => {
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("clock")
-                || lower.contains("skew")
-                || lower.contains("expired")
-                || lower.contains("not yet valid")
-            {
-                "Systemzeit prüfen: Uhrzeitabweichung verhindert den Verbindungsaufbau.".into()
-            } else if lower.contains(".lock")
-                || lower.contains("locked")
-                || lower.contains("in use")
-            {
-                "Netzwerk-Statusdatei ist noch belegt (bitte kurz warten und erneut verbinden)."
-                    .into()
-            } else if lower.contains("proxy") || lower.contains("407") {
-                "Proxy-Verbindung fehlgeschlagen (Host, Port oder Zugangsdaten prüfen).".into()
-            } else if lower.contains("timed out") || lower.contains("timeout") {
-                "Zeitüberschreitung beim Verbindungsaufbau (bei blockiertem Netz ggf. Brücke aktivieren)."
-                    .into()
-            } else if lower.contains("bootstrap")
-                || lower.contains("guard")
-                || lower.contains("directory")
-                || lower.contains("consensus")
-            {
-                "Netzwerk-Bootstrap fehlgeschlagen (Internetverbindung oder Brücken-Einstellungen prüfen)."
-                    .into()
-            } else {
-                "Verbindungsaufbau über das Overlay-Netzwerk fehlgeschlagen.".into()
-            }
-        }
+        SubrosaError::Transport(detail) => sanitize_transport_error(&detail),
         SubrosaError::Io(_) => "Dateisystemfehler beim Zugriff auf das Verzeichnis.".into(),
     }
 }
@@ -2288,6 +2341,38 @@ mod tests {
             "bootstrap failed: unable to build guard circuit".into(),
         ));
         assert!(boot_msg.contains("Bootstrap"));
+
+        let restart = sanitize_user_error(SubrosaError::Transport(
+            crate::transport::RESTART_REQUIRED_PROXY.into(),
+        ));
+        assert!(restart.contains("Neustart"));
+
+        let foreign_lock = sanitize_user_error(SubrosaError::Transport(
+            "bootstrap failed: another instance of Arti has the lock: bridges configured".into(),
+        ));
+        assert!(foreign_lock.contains("beenden und wieder öffnen"));
+
+        let pt_spawn = || {
+            SubrosaError::Transport(
+                "bootstrap failed: Problem with a pluggable transport: Couldn't execute PT binary at ~/subrosa-pt.exe: Access is denied. (os error 5)".into(),
+            )
+        };
+        assert!(sanitize_user_error(pt_spawn()).contains("subrosa-pt"));
+        assert!(
+            transport_error_detail(&pt_spawn()).is_some_and(|d| d.contains("Access is denied"))
+        );
+
+        let pt_proxy = sanitize_user_error(SubrosaError::Transport(
+            "bootstrap failed: Problem with a pluggable transport: PT binary failed to use proxy URI: 403".into(),
+        ));
+        assert!(pt_proxy.contains("Transport-Modul") && pt_proxy.contains("Proxy"));
+
+        let onion = format!("{}.onion", "b".repeat(56));
+        let masked = transport_error_detail(&SubrosaError::Transport(format!(
+            "launch onion service failed: address ({onion}) in use"
+        )));
+        assert!(masked.is_some_and(|d| d.contains("([onion])") && !d.contains("bbbb")));
+        assert!(transport_error_detail(&SubrosaError::Io(std::io::Error::other("x"))).is_none());
 
         let impostor = sanitize_user_error(SubrosaError::Crypto(
             "root key mismatch for existing contact",

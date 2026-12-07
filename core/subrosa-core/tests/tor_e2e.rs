@@ -386,3 +386,67 @@ async fn test_tor_behind_local_http_connect_proxy_with_auth() -> Result<()> {
     );
     Ok(())
 }
+
+/// Restarting the transport inside one process must re-attach to the running Tor client and
+/// onion service: Arti keeps their on-disk locks for the lifetime of the process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live Tor network E2E"]
+async fn test_restart_in_same_process_keeps_endpoint_reachable() -> Result<()> {
+    let dir = tempdir()?;
+    let (state, cache) = (dir.path().join("a-state"), dir.path().join("a-cache"));
+    let seed = [7u8; 32];
+    let direct = NetworkConfig {
+        mode: TransportMode::Direct,
+        bridge_lines: Vec::new(),
+        pt_binary_path: None,
+        proxy: None,
+    };
+
+    let (sender_tx, _sender_rx) = mpsc::channel(8);
+    let sender = SubrosaTransport::start(
+        &dir.path().join("b-state"),
+        &dir.path().join("b-cache"),
+        &direct,
+        "restart-sender",
+        sender_tx,
+    )
+    .await?;
+
+    for round in 0..2 {
+        let (tx, mut rx) = mpsc::channel(8);
+        let node =
+            SubrosaTransport::start_with_seed(&state, &cache, &direct, "subrosa-node", Some(seed), tx)
+                .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+        loop {
+            match sender.send_frame(node.local_endpoint(), &vec![0u8; FRAME_BLOCK_SIZE]).await {
+                Ok(()) => break,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let received = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(received, Ok(Some(_))), "round {round}: frame not delivered");
+        drop(node);
+    }
+
+    let mut with_proxy = direct.clone();
+    with_proxy.proxy = Some(ProxyConfig {
+        scheme: "http".into(),
+        host: "127.0.0.1".into(),
+        port: 9,
+        username: None,
+        password: None,
+    });
+    let (tx, _rx) = mpsc::channel(8);
+    let changed_proxy =
+        SubrosaTransport::start_with_seed(&state, &cache, &with_proxy, "subrosa-node", Some(seed), tx)
+            .await;
+    assert!(
+        matches!(changed_proxy, Err(SubrosaError::Transport(ref msg)) if msg.contains("restart required")),
+        "a changed direct proxy must ask for an app restart"
+    );
+    Ok(())
+}

@@ -2186,6 +2186,8 @@ class _NetworkSettingsDialogState extends State<_NetworkSettingsDialog> {
                         decoration: const InputDecoration(
                           labelText: 'Brücken-Zeilen (eine pro Zeile)',
                           hintText: 'z. B. webtunnel ...',
+                          helperText: 'Brücken-Zeilen gibt es unter bridges.torproject.org',
+                          helperMaxLines: 2,
                           border: OutlineInputBorder(),
                         ),
                       ),
