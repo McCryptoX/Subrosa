@@ -40,6 +40,11 @@ pub const MAX_ENVELOPE_JITTER_BLOCKS: usize = 2;
 /// Outer PQ-hybrid wire envelope version (`2` = CNSA 2.0+ AES-256-GCM + HKDF-SHA512).
 pub const ENVELOPE_VERSION: u8 = 2;
 
+/// Prefix tag marking an outbound queue entry stored inside encrypted `SQLCipher` for
+/// just-in-time (JIT) sealing to the peer's latest `PqTransportPublicKey` on transmission.
+/// Starts with `0xFF`, which never collides with a valid `ENVELOPE_VERSION` byte.
+pub const JIT_UNSEALED_MAGIC: [u8; 4] = [0xFF, 0x53, 0x4A, 0x33];
+
 /// Encapsulation key size for ML-KEM-1024 (FIPS 203).
 pub const MLKEM1024_EK_LEN: usize = 1568;
 
@@ -541,6 +546,36 @@ pub fn open_pq_envelope(recipient: &PqTransportKeypair, frame: &[u8]) -> Result<
     let plaintext = inner_buf[4..end].to_vec();
     inner_buf.zeroize();
     Ok(plaintext)
+}
+
+/// Packs a serialized `WireEnvelope` JSON payload with [`JIT_UNSEALED_MAGIC`] aligned to
+/// 4,096-byte blocks for encrypted at-rest storage inside `SQLCipher`'s `outbound_queue`.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] if length overflows or padding fails.
+pub fn pack_jit_outbound_payload(envelope_json: &[u8]) -> Result<Vec<u8>> {
+    let mut tagged = Vec::with_capacity(JIT_UNSEALED_MAGIC.len() + envelope_json.len());
+    tagged.extend_from_slice(&JIT_UNSEALED_MAGIC);
+    tagged.extend_from_slice(envelope_json);
+    let out = pad_to_block_size(&tagged)?;
+    tagged.zeroize();
+    Ok(out)
+}
+
+/// Extracts the inner serialized `WireEnvelope` bytes if `stored` carries [`JIT_UNSEALED_MAGIC`],
+/// returning `Ok(None)` when `stored` is already a sealed outer PQ wire frame.
+///
+/// # Errors
+/// Returns [`SubrosaError::Padding`] if block alignment or length prefix is malformed.
+pub fn try_unpack_jit_outbound_payload(stored: &[u8]) -> Result<Option<Vec<u8>>> {
+    if stored.len() < 8 || stored[4..8] != JIT_UNSEALED_MAGIC {
+        return Ok(None);
+    }
+    let unpadded = unpad_from_block_size(stored)?;
+    if !unpadded.starts_with(&JIT_UNSEALED_MAGIC) {
+        return Ok(None);
+    }
+    Ok(Some(unpadded[JIT_UNSEALED_MAGIC.len()..].to_vec()))
 }
 
 /// Computes a symmetric, human-comparable 8-digit pairing/safety verification code (`XXXX-XXXX`).

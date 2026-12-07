@@ -20,7 +20,7 @@ use crate::{
     engine::{PENDING_ENDPOINT_PLACEHOLDER, SubrosaEngine},
     error::{Result, SubrosaError},
     identity::{COMPACT_INVITE_PREFIX, compute_verification_emojis},
-    keystore::{Argon2Params, Argon2idMasterPasswordProvider},
+    keystore::{Argon2Params, Argon2idMasterPasswordProvider, KeyStoreProvider},
     queue::{
         OutboundAttemptResult, PreparedTarget, finalize_outbound_batch, prepare_due_outbound_batch,
     },
@@ -248,6 +248,7 @@ pub struct ConnectionTelemetryDto {
 #[flutter_rust_bridge::frb(ignore)]
 struct UnlockedSession {
     engine: SubrosaEngine,
+    keystore: Arc<dyn KeyStoreProvider>,
     data_dir: PathBuf,
 }
 
@@ -371,16 +372,17 @@ async fn unlock_with_argon2_params(
         clean_name
     };
 
+    let keystore = Arc::new(Argon2idMasterPasswordProvider::new(
+        SecretString::from(master_password),
+        argon2_params,
+    ));
+    let ks_for_unlock = Arc::clone(&keystore);
     let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
         let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
-        let keystore = Argon2idMasterPasswordProvider::new(
-            SecretString::from(master_password),
-            argon2_params,
-        );
         let eng = SubrosaEngine::open_or_initialize(
             &db_path,
             &salt_path,
-            &keystore,
+            ks_for_unlock.as_ref(),
             &name_for_init,
             &clean_label,
             &placeholder,
@@ -399,6 +401,7 @@ async fn unlock_with_argon2_params(
         let mut guard = session().profile.lock().await;
         *guard = Some(UnlockedSession {
             engine,
+            keystore,
             data_dir: dir,
         });
     }
@@ -448,16 +451,17 @@ pub async fn restore_account_from_backup(
         device_label.trim().to_owned()
     };
 
+    let keystore = Arc::new(Argon2idMasterPasswordProvider::new(
+        SecretString::from(master_password),
+        Argon2Params::production_default(),
+    ));
+    let ks_for_restore = Arc::clone(&keystore);
     let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
         let backup_bytes = std::fs::read(&backup_path)?;
-        let keystore = Argon2idMasterPasswordProvider::new(
-            SecretString::from(master_password),
-            Argon2Params::production_default(),
-        );
         SubrosaEngine::restore_from_backup_bytes(
             &db_path,
             &salt_path,
-            &keystore,
+            ks_for_restore.as_ref(),
             &backup_bytes,
             &SecretString::from(backup_password),
             &clean_label,
@@ -473,6 +477,7 @@ pub async fn restore_account_from_backup(
         let mut guard = session().profile.lock().await;
         *guard = Some(UnlockedSession {
             engine,
+            keystore,
             data_dir: dir,
         });
     }
@@ -1515,10 +1520,13 @@ async fn flush_unlocked(
     for _ in 0..MAX_FLUSH_PASSES {
         let now = current_unix_ts();
         let prepared = {
-            let guard = session().profile.lock().await;
-            let Some(ref unlocked) = *guard else {
+            let mut guard = session().profile.lock().await;
+            let Some(ref mut unlocked) = *guard else {
                 break;
             };
+            let _ = unlocked
+                .engine
+                .maintain_outer_transport_keys(unlocked.keystore.as_ref(), now);
             unlocked
                 .engine
                 .storage()

@@ -6,6 +6,9 @@ use rand::RngExt;
 use tracing::warn;
 
 use crate::{
+    crypto::{
+        PqTransportPublicKey, X25519_PK_LEN, seal_pq_envelope, try_unpack_jit_outbound_payload,
+    },
     error::Result,
     storage::{OutboundQueueItem, Storage},
     transport::{EndpointHandle, SubrosaTransport},
@@ -145,12 +148,35 @@ pub fn prepare_due_outbound_batch(
         {
             continue;
         }
-        let target = match storage.get_contact_device(&item.target_device_id)? {
-            None => PreparedTarget::Invalid("unknown_target_device"),
-            Some(dev) if dev.status != "active" => PreparedTarget::Invalid("target_device_revoked"),
+        let (target, padded_payload) = match storage.get_contact_device(&item.target_device_id)? {
+            None => (PreparedTarget::Invalid("unknown_target_device"), item.padded_payload),
+            Some(dev) if dev.status != "active" => (
+                PreparedTarget::Invalid("target_device_revoked"),
+                item.padded_payload,
+            ),
             Some(dev) => match EndpointHandle::parse(&dev.endpoint_handle) {
-                Ok(ep) => PreparedTarget::Ready(ep),
-                Err(_) => PreparedTarget::Invalid("invalid_endpoint"),
+                Ok(ep) => {
+                    let sealed = if let Some(envelope_json) =
+                        try_unpack_jit_outbound_payload(&item.padded_payload)?
+                    {
+                        let x25519_pk: [u8; X25519_PK_LEN] = dev
+                            .transport_pubkey_x25519
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| {
+                                crate::error::SubrosaError::Crypto("invalid peer x25519 key")
+                            })?;
+                        let recipient_pk = PqTransportPublicKey {
+                            mlkem1024_ek: dev.transport_pubkey_mlkem1024,
+                            x25519_pk,
+                        };
+                        seal_pq_envelope(&recipient_pk, &envelope_json)?
+                    } else {
+                        item.padded_payload
+                    };
+                    (PreparedTarget::Ready(ep), sealed)
+                }
+                Err(_) => (PreparedTarget::Invalid("invalid_endpoint"), item.padded_payload),
             },
         };
         if matches!(target, PreparedTarget::Ready(_)) {
@@ -169,7 +195,7 @@ pub fn prepare_due_outbound_batch(
             envelope_kind: item.envelope_kind,
             related_message_id: item.related_message_id,
             attempt_count: item.attempt_count,
-            padded_payload: item.padded_payload,
+            padded_payload,
             target,
         });
     }

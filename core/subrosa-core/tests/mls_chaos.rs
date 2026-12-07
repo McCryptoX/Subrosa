@@ -113,9 +113,10 @@ fn deliver_all_due(sender: &SubrosaEngine, peers: &[&SubrosaEngine]) -> Result<u
                 }
             }
         } else {
+            let sealed = sender.seal_outbound_item_payload(item)?;
             for peer in peers {
                 if peer.local_device_id() == item.target_device_id {
-                    let _ = peer.process_incoming_wire_frame(&item.padded_payload)?;
+                    let _ = peer.process_incoming_wire_frame(&sealed)?;
                     routed = true;
                     break;
                 }
@@ -432,8 +433,9 @@ fn chaos_engine_three_party_reorder_drop_duplicate_and_corrupt_frames() -> Resul
                     let _ = node.queue_text_message(&conv_id, &body)?;
                     sent_per_sender[sender_idx].push(body);
                 }
-                for item in node.storage().list_due_outbound(i64::MAX)? {
+                for mut item in node.storage().list_due_outbound(i64::MAX)? {
                     if already_queued_ids.insert(item.queue_id.clone()) {
+                        item.padded_payload = node.seal_outbound_item_payload(&item)?;
                         in_flight.push(InFlightFrame { sender_idx, item });
                     }
                 }
@@ -578,7 +580,8 @@ fn deliver_targeted_only(
         let delivered = if item.target_device_id.starts_with("invite-hop:") {
             recipient.process_incoming_invite_frame(&item.padded_payload)?
         } else if item.target_device_id == recipient.local_device_id() {
-            let _ = recipient.process_incoming_wire_frame(&item.padded_payload)?;
+            let sealed = sender.seal_outbound_item_payload(item)?;
+            let _ = recipient.process_incoming_wire_frame(&sealed)?;
             true
         } else {
             false
@@ -651,8 +654,9 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
         assert_eq!(dave_due.len(), 9); // 3 messages x 3 peers
         for item in &dave_due {
             if item.target_device_id == carol.local_device_id() {
+                let sealed = dave.seal_outbound_item_payload(item)?;
                 // Overtaking epoch-2 frame MUST return Err (`RemoteAhead`) without poisoning state!
-                assert!(carol.process_incoming_wire_frame(&item.padded_payload).is_err());
+                assert!(carol.process_incoming_wire_frame(&sealed).is_err());
                 let c_conv = carol
                     .storage()
                     .get_conversation(&conv_id)?
@@ -695,9 +699,10 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
         assert_eq!(bob_backlog.len(), 20);
         rng.shuffle(&mut bob_backlog);
         for (s_idx, item) in bob_backlog {
-            let _ = bob.process_incoming_wire_frame(&item.padded_payload)?;
-            let now = unix_now();
             let s_eng = if s_idx == 0 { &alice } else { &carol };
+            let sealed = s_eng.seal_outbound_item_payload(&item)?;
+            let _ = bob.process_incoming_wire_frame(&sealed)?;
+            let now = unix_now();
             s_eng
                 .storage()
                 .update_outbound_state(&item.queue_id, "acked", 1, now, None, now)?;

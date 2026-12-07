@@ -21,7 +21,8 @@ use crate::{
     },
     crypto::{
         DeviceSigningKey, PqTransportKeypair, PqTransportPublicKey, compute_verification_code,
-        pad_to_randomized_bucket, seal_pq_envelope, unpad_from_block_size,
+        pack_jit_outbound_payload, pad_to_randomized_bucket, seal_pq_envelope,
+        try_unpack_jit_outbound_payload, unpad_from_block_size,
     },
     error::{Result, SubrosaError},
     identity::{
@@ -333,6 +334,13 @@ pub enum InboundAction {
 /// Maximum UTF-8 byte length of a single user text message (16 KB).
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 
+/// Automatic outer `ML-KEM-1024 + X25519` transport key rotation interval (24 hours).
+pub const OUTER_KEY_ROTATION_INTERVAL_SECS: i64 = 86_400;
+
+/// In-memory grace window for retaining the prior outer transport keypair while in-flight
+/// Tor frames drain, zeroized automatically once elapsed or on profile lock (10 minutes).
+pub const OUTER_KEY_GRACE_WINDOW_SECS: i64 = 600;
+
 /// Monotonic hybrid certificate sequence number: `(unix_ts_secs << 16)` floor combined with
 /// `prev_seq + 1`. Allows up to 65,535 rotations/sec while ensuring a later backup restore
 /// (`is_restore = true`, +1s floor) strictly dominates any post-backup outer key rotations.
@@ -350,6 +358,8 @@ pub struct SubrosaEngine {
     device_seed: SecretBox<[u8; 32]>,
     pq_keys: PqTransportKeypair,
     previous_pq_keys: Option<PqTransportKeypair>,
+    previous_pq_keys_expires_at: Option<i64>,
+    last_outer_rotation_at: i64,
     signing_key: DeviceSigningKey,
     local_account: LocalAccountRecord,
     local_device: LocalDeviceRecord,
@@ -469,6 +479,8 @@ impl SubrosaEngine {
             device_seed,
             pq_keys,
             previous_pq_keys: None,
+            previous_pq_keys_expires_at: None,
+            last_outer_rotation_at: now,
             signing_key,
             local_account,
             local_device,
@@ -536,12 +548,19 @@ impl SubrosaEngine {
         }
 
         info!(device_id = %device.device_id, "unlocked existing local profile");
+        let last_rot = device
+            .device_cert_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<DeviceCert>(b).ok())
+            .map_or(device.created_at, |cert| cert.issued_at);
         let mut engine = Self {
             storage,
             master_keys,
             device_seed,
             pq_keys,
             previous_pq_keys: None,
+            previous_pq_keys_expires_at: None,
+            last_outer_rotation_at: last_rot,
             signing_key,
             local_account: account,
             local_device: device,
@@ -762,8 +781,7 @@ impl SubrosaEngine {
             if peer_dev.status != "active" {
                 continue;
             }
-            let recipient_pk = pq_pk_from_device(&peer_dev)?;
-            let padded_frame = seal_pq_envelope(&recipient_pk, &envelope_json)?;
+            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -1014,6 +1032,55 @@ impl SubrosaEngine {
     /// pre-rotation transport keys become permanently undecryptable (device-level outer FS).
     pub fn clear_previous_outer_keys(&mut self) {
         self.previous_pq_keys = None;
+        self.previous_pq_keys_expires_at = None;
+    }
+
+    /// Periodic outer PQ transport key maintenance:
+    /// 1. Zeroizes expired `previous_pq_keys` after [`OUTER_KEY_GRACE_WINDOW_SECS`].
+    /// 2. Triggers automatic rotation once every [`OUTER_KEY_ROTATION_INTERVAL_SECS`] (24h)
+    ///    when at least one active conversation exists.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if persistence or key rotation fails.
+    pub fn maintain_outer_transport_keys(
+        &mut self,
+        keystore: &dyn KeyStoreProvider,
+        now: i64,
+    ) -> Result<bool> {
+        if self
+            .previous_pq_keys_expires_at
+            .is_some_and(|exp| now >= exp)
+        {
+            self.clear_previous_outer_keys();
+        }
+        if now.saturating_sub(self.last_outer_rotation_at) >= OUTER_KEY_ROTATION_INTERVAL_SECS
+            && !self.storage.list_conversations()?.is_empty()
+        {
+            let _ = self.rotate_outer_transport_keys_at(keystore, now)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Seals an `OutboundQueueItem` just-in-time (JIT) to the target device's latest pinned
+    /// `PqTransportPublicKey` if it carries `JIT_UNSEALED_MAGIC`, or returns already-sealed bytes.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError`] if the peer device is missing, revoked, or encryption fails.
+    pub fn seal_outbound_item_payload(&self, item: &OutboundQueueItem) -> Result<Vec<u8>> {
+        if let Some(envelope_json) = try_unpack_jit_outbound_payload(&item.padded_payload)? {
+            let peer_dev = self
+                .storage
+                .get_contact_device(&item.target_device_id)?
+                .ok_or_else(|| SubrosaError::Storage("missing peer device record".into()))?;
+            if peer_dev.status != "active" {
+                return Err(SubrosaError::Storage("target device revoked".into()));
+            }
+            let recipient_pk = pq_pk_from_device(&peer_dev)?;
+            seal_pq_envelope(&recipient_pk, &envelope_json)
+        } else {
+            Ok(item.padded_payload.clone())
+        }
     }
 
     /// Rotates this device's outer `ML-KEM-1024 + X25519` transport keypair, signs a higher-sequence
@@ -1024,9 +1091,16 @@ impl SubrosaEngine {
     /// # Errors
     /// Returns [`SubrosaError`] if root key unlock, key derivation, cert signing, or SQL write fails.
     pub fn rotate_outer_transport_keys(&mut self, keystore: &dyn KeyStoreProvider) -> Result<u64> {
+        self.rotate_outer_transport_keys_at(keystore, current_unix_ts())
+    }
+
+    fn rotate_outer_transport_keys_at(
+        &mut self,
+        keystore: &dyn KeyStoreProvider,
+        now: i64,
+    ) -> Result<u64> {
         let ep = EndpointHandle::parse(&self.local_device.endpoint_handle)?;
         let root_key = self.unlock_root_key()?;
-        let now = current_unix_ts();
         let new_seq = next_monotonic_cert_seq(
             self.local_account
                 .root_cert_sequence
@@ -1075,6 +1149,8 @@ impl SubrosaEngine {
 
         let old_pq = std::mem::replace(&mut self.pq_keys, new_pq_keys);
         self.previous_pq_keys = Some(old_pq);
+        self.previous_pq_keys_expires_at = Some(now.saturating_add(OUTER_KEY_GRACE_WINDOW_SECS));
+        self.last_outer_rotation_at = now;
         self.device_seed = new_device_seed;
         self.signing_key = new_signing_key;
 
@@ -1100,8 +1176,7 @@ impl SubrosaEngine {
                 if peer_dev.status != "active" {
                     continue;
                 }
-                let recipient_pk = pq_pk_from_device(&peer_dev)?;
-                let padded_frame = seal_pq_envelope(&recipient_pk, &update_json)?;
+                let padded_frame = pack_jit_outbound_payload(&update_json)?;
                 self.storage.enqueue_outbound(&OutboundQueueItem {
                     queue_id: format!("q-{}", Uuid::new_v4()),
                     conversation_id: conv.conversation_id.clone(),
@@ -1745,8 +1820,7 @@ impl SubrosaEngine {
             if let Some(peer_dev) = self.storage.get_contact_device(dev_id)?
                 && peer_dev.status == "active"
             {
-                let recipient_pk = pq_pk_from_device(&peer_dev)?;
-                let padded_frame = seal_pq_envelope(&recipient_pk, &commit_json)?;
+                let padded_frame = pack_jit_outbound_payload(&commit_json)?;
                 self.storage.enqueue_outbound(&OutboundQueueItem {
                     queue_id: format!("q-{}", Uuid::new_v4()),
                     conversation_id: conversation_id.to_owned(),
@@ -2287,8 +2361,7 @@ impl SubrosaEngine {
             };
             let json = serde_json::to_vec(&reconnect)
                 .map_err(|_| SubrosaError::Serialization("reconnect encode"))?;
-            let recipient_pk = pq_pk_from_device(&peer_dev)?;
-            let padded_frame = seal_pq_envelope(&recipient_pk, &json)?;
+            let padded_frame = pack_jit_outbound_payload(&json)?;
             storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: primary_conv_id,
@@ -2312,6 +2385,8 @@ impl SubrosaEngine {
             device_seed,
             pq_keys,
             previous_pq_keys: None,
+            previous_pq_keys_expires_at: None,
+            last_outer_rotation_at: now,
             signing_key,
             local_account,
             local_device,
@@ -2575,8 +2650,10 @@ impl SubrosaEngine {
             let Some(peer_dev) = self.storage.get_contact_device(dev_id)? else {
                 return Err(SubrosaError::Storage("missing peer device record".into()));
             };
-            let recipient_pk = pq_pk_from_device(&peer_dev)?;
-            let padded_frame = seal_pq_envelope(&recipient_pk, &envelope_json)?;
+            if peer_dev.status != "active" {
+                continue;
+            }
+            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -2724,8 +2801,7 @@ impl SubrosaEngine {
             if peer_dev.status != "active" {
                 continue;
             }
-            let recipient_pk = pq_pk_from_device(&peer_dev)?;
-            let padded_frame = seal_pq_envelope(&recipient_pk, &envelope_json)?;
+            let padded_frame = pack_jit_outbound_payload(&envelope_json)?;
             self.storage.enqueue_outbound(&OutboundQueueItem {
                 queue_id: format!("q-{}", Uuid::new_v4()),
                 conversation_id: conversation_id.to_owned(),
@@ -3849,7 +3925,8 @@ mod tests {
         let alice_out = alice.storage().list_due_outbound(i64::MAX)?;
         assert_eq!(alice_out.len(), 2);
         for item in &alice_out {
-            bob.process_incoming_wire_frame(&item.padded_payload)?;
+            let sealed = alice.seal_outbound_item_payload(item)?;
+            bob.process_incoming_wire_frame(&sealed)?;
         }
 
         let code_b = bob
@@ -3984,7 +4061,8 @@ mod tests {
         // Exchange initial message before wipe.
         let m1 = alice.queue_text_message(&conv_id, "Vor Backup")?;
         for item in alice.storage().list_due_outbound(i64::MAX)? {
-            bob.process_incoming_wire_frame(&item.padded_payload)?;
+            let sealed = alice.seal_outbound_item_payload(&item)?;
+            bob.process_incoming_wire_frame(&sealed)?;
             alice.storage().update_outbound_state(
                 &item.queue_id,
                 "acked",
@@ -4036,8 +4114,9 @@ mod tests {
         let reconnect_items = alice_restored.storage().list_due_outbound(i64::MAX)?;
         assert_eq!(reconnect_items.len(), 1);
         assert_eq!(reconnect_items[0].envelope_kind, "reconnect");
+        let reconnect_sealed = alice_restored.seal_outbound_item_payload(&reconnect_items[0])?;
         assert!(matches!(
-            bob.process_incoming_wire_frame(&reconnect_items[0].padded_payload)?,
+            bob.process_incoming_wire_frame(&reconnect_sealed)?,
             InboundAction::ReconnectApplied {
                 new_sequence,
                 conversations_updated: 1,
@@ -4053,7 +4132,7 @@ mod tests {
 
         // Replay of the same cert sequence must trigger CertSequenceConflict.
         assert!(matches!(
-            bob.process_incoming_wire_frame(&reconnect_items[0].padded_payload)?,
+            bob.process_incoming_wire_frame(&reconnect_sealed)?,
             InboundAction::CertSequenceConflict {
                 received_seq,
                 known_seq,
@@ -4062,7 +4141,8 @@ mod tests {
         ));
 
         for item in bob.storage().list_due_outbound(i64::MAX)? {
-            let act = alice_restored.process_incoming_wire_frame(&item.padded_payload)?;
+            let sealed = bob.seal_outbound_item_payload(&item)?;
+            let act = alice_restored.process_incoming_wire_frame(&sealed)?;
             assert_eq!(act, InboundAction::ResyncedConversation(conv_id.to_owned()));
             bob.storage().update_outbound_state(
                 &item.queue_id,
@@ -4083,8 +4163,9 @@ mod tests {
         let _m2 = alice_restored.queue_text_message(conv_id, "Nach Restore wieder da!")?;
         for item in alice_restored.storage().list_due_outbound(i64::MAX)? {
             if item.envelope_kind == "application" {
+                let sealed = alice_restored.seal_outbound_item_payload(&item)?;
                 assert!(matches!(
-                    bob.process_incoming_wire_frame(&item.padded_payload)?,
+                    bob.process_incoming_wire_frame(&sealed)?,
                     InboundAction::MessageReceived { .. }
                 ));
             }
@@ -4097,8 +4178,9 @@ mod tests {
 
         let _m3 = bob.queue_text_message(conv_id, "Willkommen zurück, Alice!")?;
         for item in bob.storage().list_due_outbound(i64::MAX)? {
+            let sealed = bob.seal_outbound_item_payload(&item)?;
             assert!(matches!(
-                alice_restored.process_incoming_wire_frame(&item.padded_payload)?,
+                alice_restored.process_incoming_wire_frame(&sealed)?,
                 InboundAction::MessageReceived { .. }
             ));
         }
@@ -4242,9 +4324,10 @@ mod tests {
                     }
                 }
             } else {
+                let sealed = sender.seal_outbound_item_payload(item)?;
                 for peer in peers {
                     if peer.local_device_id() == item.target_device_id {
-                        let _ = peer.process_incoming_wire_frame(&item.padded_payload)?;
+                        let _ = peer.process_incoming_wire_frame(&sealed)?;
                         matched = true;
                         break;
                     }
@@ -4309,9 +4392,10 @@ mod tests {
         let _ = bob.queue_text_message(&conv_id, "Nach Löschung")?;
         let bob_due = bob.storage().list_due_outbound(i64::MAX)?;
         assert_eq!(bob_due.len(), 1);
+        let bob_sealed = bob.seal_outbound_item_payload(&bob_due[0])?;
         assert!(
             alice
-                .process_incoming_wire_frame(&bob_due[0].padded_payload)
+                .process_incoming_wire_frame(&bob_sealed)
                 .is_err()
         );
         Ok(())
@@ -4457,16 +4541,15 @@ mod tests {
         let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
         let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
 
-        // Capture a wire frame encrypted to Bob's initial outer transport keypair (seq = 1).
+        // Capture a wire frame encrypted to Bob's initial outer transport keypair.
         let _ = alice.queue_text_message(&conv_id, "Vor Rotation")?;
-        let pre_rot_frame = alice.storage().list_due_outbound(i64::MAX)?[0]
-            .padded_payload
-            .clone();
+        let pre_rot_frame = alice.seal_outbound_item_payload(&alice.storage().list_due_outbound(i64::MAX)?[0])?;
         assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
 
-        // Also queue an in-flight frame to Bob's old key right before Bob rotates!
+        // Also seal an in-flight frame to Bob's old key right before Bob rotates!
         let _ = alice.queue_text_message(&conv_id, "Während Rotation unterwegs")?;
-        let in_flight_frame = alice.storage().list_due_outbound(i64::MAX)?[0].clone();
+        let in_flight_item = alice.storage().list_due_outbound(i64::MAX)?[0].clone();
+        let in_flight_sealed = alice.seal_outbound_item_payload(&in_flight_item)?;
 
         // Bob rotates his outer ML-KEM-1024 + X25519 transport keypair (monotonically higher seq).
         let old_seq = bob.local_device.device_cert_seq;
@@ -4478,10 +4561,10 @@ mod tests {
         assert!(new_seq > old_seq);
 
         // Grace window allows the already-in-flight frame to still decrypt cleanly!
-        let _ = bob.process_incoming_wire_frame(&in_flight_frame.padded_payload)?;
+        let _ = bob.process_incoming_wire_frame(&in_flight_sealed)?;
         let now = current_unix_ts();
         alice.storage().update_outbound_state(
-            &in_flight_frame.queue_id,
+            &in_flight_item.queue_id,
             "acked",
             1,
             now,
@@ -4638,8 +4721,8 @@ mod tests {
         );
         let _ = bob.handle_incoming_invite_exchange(&welcome_1on1)?;
 
-        // 1. Ongoing chat traffic classes (short text, 16 KB max text, ReadReceipt,
-        //    TransportKeyUpdate) MUST ALL share {32 KB, 36 KB, 40 KB}.
+        // 1. Short text, max-length 16 KB text, ReadReceipt, TransportKeyUpdate, and
+        //    real 3-party Add Commit with UpdatePath MUST ALL be measured after JIT sealing.
         let _ = alice.queue_text_message(&conv_id, "hi")?;
         let text_short_item = alice
             .storage()
@@ -4647,15 +4730,13 @@ mod tests {
             .into_iter()
             .find(|i| i.envelope_kind == "application")
             .ok_or(SubrosaError::Queue("missing short text"))?;
+        let text_short_sealed = alice.seal_outbound_item_payload(&text_short_item)?;
         assert!(
-            matches!(
-                text_short_item.padded_payload.len(),
-                32_768 | 36_864 | 40_960
-            ),
+            matches!(text_short_sealed.len(), 32_768 | 36_864 | 40_960),
             "short text outside 32-40 KB bucket: {}",
-            text_short_item.padded_payload.len()
+            text_short_sealed.len()
         );
-        let _ = bob.process_incoming_wire_frame(&text_short_item.padded_payload)?;
+        let _ = bob.process_incoming_wire_frame(&text_short_sealed)?;
 
         // Real ReadReceipt
         let _ = bob.mark_conversation_read(&conv_id)?;
@@ -4665,10 +4746,11 @@ mod tests {
             .into_iter()
             .find(|i| i.envelope_kind == "application")
             .ok_or(SubrosaError::Queue("missing receipt"))?;
+        let receipt_sealed = bob.seal_outbound_item_payload(&receipt_item)?;
         assert!(
-            matches!(receipt_item.padded_payload.len(), 32_768 | 36_864 | 40_960),
+            matches!(receipt_sealed.len(), 32_768 | 36_864 | 40_960),
             "read receipt outside 32-40 KB bucket: {}",
-            receipt_item.padded_payload.len()
+            receipt_sealed.len()
         );
 
         // Real max-length 16 KB text
@@ -4680,13 +4762,11 @@ mod tests {
             .into_iter()
             .find(|i| i.related_message_id.as_deref() == Some(max_msg_id.as_str()))
             .ok_or(SubrosaError::Queue("missing max text"))?;
+        let text_max_sealed = alice.seal_outbound_item_payload(&text_max_item)?;
         assert!(
-            matches!(
-                text_max_item.padded_payload.len(),
-                32_768 | 36_864 | 40_960
-            ),
+            matches!(text_max_sealed.len(), 32_768 | 36_864 | 40_960),
             "16 KB max text outside 32-40 KB bucket: {}",
-            text_max_item.padded_payload.len()
+            text_max_sealed.len()
         );
 
         // Real TransportKeyUpdate
@@ -4695,13 +4775,14 @@ mod tests {
         let tku_item = tku_items
             .last()
             .ok_or(SubrosaError::Queue("missing transport key update"))?;
+        let tku_sealed = alice.seal_outbound_item_payload(tku_item)?;
         assert!(
-            matches!(tku_item.padded_payload.len(), 32_768 | 36_864 | 40_960),
+            matches!(tku_sealed.len(), 32_768 | 36_864 | 40_960),
             "TransportKeyUpdate outside 32-40 KB bucket: {}",
-            tku_item.padded_payload.len()
+            tku_sealed.len()
         );
 
-        // 2. MLS Self-Update Commit (no member_certs) shares {32 KB, 36 KB, 40 KB}, whereas
+        // 2. MLS Remove Commit (no member_certs) shares {32 KB, 36 KB, 40 KB}, whereas
         //    membership-Add Commit (carries newcomer DeviceCert v2) & 3-party Welcome scale cleanly.
         let (_, inv_b2) = bob.create_compact_one_time_invite(&ep_inv, 3600)?;
         let (_, inv_c) = carol.create_compact_one_time_invite(&ep_inv, 3600)?;
@@ -4736,11 +4817,12 @@ mod tests {
             .iter()
             .find(|i| i.conversation_id == grp_id && i.envelope_kind == "commit")
             .ok_or(SubrosaError::Queue("missing add commit"))?;
+        let commit_sealed = alice.seal_outbound_item_payload(commit_item)?;
         // 4-party Add Commit with UpdatePath + newcomer DeviceCert v2 -> {64, 68, 72} KB.
         assert!(
-            matches!(commit_item.padded_payload.len(), 65_536 | 69_632 | 73_728),
+            matches!(commit_sealed.len(), 65_536 | 69_632 | 73_728),
             "unexpected 4-party Add Commit size: {}",
-            commit_item.padded_payload.len()
+            commit_sealed.len()
         );
 
         // Remove Commit on the 4-party group (carries UpdatePath, zero member_certs)
@@ -4843,6 +4925,56 @@ mod tests {
         assert_eq!(
             msgs.last().map(|m| m.body_text.as_str()),
             Some("Nach Post-Rotation-Restore")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offline_queued_message_seals_jit_to_rotated_peer_key_without_persisted_grace_key() -> Result<()> {
+        let dir_a = tempdir()?;
+        let dir_b = tempdir()?;
+        let (mut alice, _ep_a) = init_test_engine(dir_a.path(), "Alice", 'a')?;
+        let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
+        let (conv_id, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep_b)?;
+
+        let ks_a = Argon2idMasterPasswordProvider::new(
+            SecretString::from("test-pass-12345".to_owned()),
+            Argon2Params::fast_for_tests(),
+        );
+
+        // 1. Bob queues a text message while Alice is offline; `outbound_queue` holds JIT payload
+        //    inside encrypted SQLCipher (NOT yet sealed to any static pre-rotation key!).
+        let _ = bob.queue_text_message(&conv_id, "JIT sealed after Alice rotated")?;
+
+        // 2. Alice rotates outer keys (24h cadence) and immediately wipes her grace key
+        //    (simulating app lock / grace timeout: zero old key retained!).
+        let t0 = alice.last_outer_rotation_at;
+        assert!(!alice.maintain_outer_transport_keys(&ks_a, t0 + 100)?);
+        assert!(alice.maintain_outer_transport_keys(
+            &ks_a,
+            t0 + OUTER_KEY_ROTATION_INTERVAL_SECS + 1
+        )?);
+        assert_eq!(deliver_due_frames(&alice, &[&bob])?, 1);
+        // Grace expires cleanly via maintain_outer_transport_keys without throwing errors.
+        assert!(!alice.maintain_outer_transport_keys(
+            &ks_a,
+            t0 + OUTER_KEY_ROTATION_INTERVAL_SECS + OUTER_KEY_GRACE_WINDOW_SECS + 2
+        )?);
+        assert!(alice.previous_pq_keys.is_none());
+
+        // 3. Bob flushes his previously queued message through production `prepare_due_outbound_batch`,
+        //    which JIT-seals it directly to Alice's NEW outer transport key!
+        let batch = crate::queue::prepare_due_outbound_batch(bob.storage(), i64::MAX, 16)?;
+        assert_eq!(batch.len(), 1);
+        let action = alice.process_incoming_wire_frame(&batch[0].padded_payload)?;
+        assert!(matches!(action, InboundAction::MessageReceived { .. }));
+        assert_eq!(
+            alice
+                .storage()
+                .list_messages(&conv_id)?
+                .last()
+                .map(|m| m.body_text.as_str()),
+            Some("JIT sealed after Alice rotated")
         );
         Ok(())
     }
