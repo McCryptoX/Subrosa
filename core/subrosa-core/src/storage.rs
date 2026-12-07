@@ -770,6 +770,7 @@ impl Storage {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(device_id) DO UPDATE SET
                     endpoint_handle = excluded.endpoint_handle,
+                    signing_pubkey_ed25519 = excluded.signing_pubkey_ed25519,
                     transport_pubkey_x25519 = excluded.transport_pubkey_x25519,
                     transport_pubkey_mlkem1024 = excluded.transport_pubkey_mlkem1024,
                     status = excluded.status,
@@ -1936,6 +1937,18 @@ impl Storage {
         Ok(out)
     }
 
+    pub(crate) fn retry_outbound_for_device(&self, device_id: &str, now: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE outbound_queue
+             SET next_retry_at = ?2
+             WHERE target_device_id = ?1 AND state = 'pending' AND next_retry_at > ?2;",
+                params![device_id, now],
+            )
+            .map_err(|err| SubrosaError::Storage(err.to_string()))?;
+        Ok(())
+    }
+
     /// Counts all outbound queue items not yet acknowledged or permanently failed.
     ///
     /// # Errors
@@ -2070,7 +2083,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Removes an acknowledged `outbound_queue` entry immediately so ~32–40 KB padded blobs
+    /// Removes an acknowledged `outbound_queue` entry immediately so padded blobs
     /// do not accumulate indefinitely inside `SQLCipher`.
     ///
     /// # Errors

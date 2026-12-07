@@ -15,7 +15,6 @@ use ml_kem::{
     Decapsulate, Encapsulate, EncapsulationKey, FromSeed, KeyExport, MlKem1024, Seed as MlKemSeed,
     TryKeyInit,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha512};
@@ -39,7 +38,7 @@ pub const ENVELOPE_BUCKET_BLOCKS: usize = 10;
 /// `[80 KiB, 84 KiB, 88 KiB]`).
 pub const MAX_ENVELOPE_JITTER_BLOCKS: usize = 2;
 
-/// Outer PQ-hybrid wire version. Version 3 carries binary MessagePack payloads.
+/// Outer PQ-hybrid wire version. Version 3 carries binary `MessagePack` payloads.
 pub const ENVELOPE_VERSION: u8 = 3;
 
 pub(crate) fn encode_wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -57,21 +56,27 @@ pub(crate) fn decode_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Resul
 }
 
 /// Retains the JSON representation used by local records while encoding byte fields as
-/// MessagePack binary on the wire.
+/// `MessagePack` binary on the wire.
 pub(crate) mod wire_bytes {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde::{Deserializer, Serializer, de::Visitor};
 
-    use super::*;
-
-    pub fn serialize<S: Serializer>(value: &str, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        value: &str,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
             return serializer.serialize_str(value);
         }
-        let bytes = URL_SAFE_NO_PAD.decode(value).map_err(serde::ser::Error::custom)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(value)
+            .map_err(serde::ser::Error::custom)?;
         serializer.serialize_bytes(&bytes)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<String, D::Error> {
         struct Base64OrBytes;
 
         impl Visitor<'_> for Base64OrBytes {
@@ -85,7 +90,10 @@ pub(crate) mod wire_bytes {
                 Ok(value.to_owned())
             }
 
-            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> std::result::Result<String, E> {
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                value: &[u8],
+            ) -> std::result::Result<String, E> {
                 Ok(URL_SAFE_NO_PAD.encode(value))
             }
         }

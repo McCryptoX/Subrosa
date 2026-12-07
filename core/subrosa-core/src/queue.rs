@@ -160,7 +160,10 @@ pub fn prepare_due_outbound_batch(
                     Ok(sealed) => (PreparedTarget::Ready(ep), sealed),
                     Err(code) => (PreparedTarget::Invalid(code), item.padded_payload),
                 },
-                Err(_) => (PreparedTarget::Invalid("invalid_endpoint"), item.padded_payload),
+                Err(_) => (
+                    PreparedTarget::Invalid("invalid_endpoint"),
+                    item.padded_payload,
+                ),
             },
         };
         if matches!(target, PreparedTarget::Ready(_)) {
@@ -190,7 +193,9 @@ pub(crate) fn prepare_payload(
     device: &ContactDeviceRecord,
     payload: &[u8],
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let Some(mut wire) = try_unpack_jit_outbound_payload(payload).map_err(|_| "invalid_queue_payload")? else {
+    let Some(mut wire) =
+        try_unpack_jit_outbound_payload(payload).map_err(|_| "invalid_queue_payload")?
+    else {
         if payload.first() == Some(&2) {
             return Err("unsupported_queued_wire_version");
         }
@@ -204,7 +209,10 @@ pub(crate) fn prepare_payload(
     }
     let recipient_pk = PqTransportPublicKey {
         mlkem1024_ek: device.transport_pubkey_mlkem1024.clone(),
-        x25519_pk: device.transport_pubkey_x25519.as_slice().try_into()
+        x25519_pk: device
+            .transport_pubkey_x25519
+            .as_slice()
+            .try_into()
             .map_err(|_| "invalid_target_key")?,
     };
     seal_pq_envelope(&recipient_pk, &wire).map_err(|_| "invalid_queue_payload")
@@ -345,10 +353,7 @@ async fn deliver_single_queue_item(
         now_unix,
     )?;
 
-    match sender
-        .send_padded_frame(&endpoint, &payload)
-        .await
-    {
+    match sender.send_padded_frame(&endpoint, &payload).await {
         Ok(()) => {
             storage.update_outbound_state(
                 &item.queue_id,

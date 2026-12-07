@@ -321,9 +321,12 @@ pub fn is_profile_initialized(data_dir: String) -> bool {
 }
 
 /// Estimates how guessable a passphrase is locally and returns a score from 0 to 4.
+#[must_use]
 pub fn estimate_passphrase_strength(passphrase: String) -> u8 {
     let passphrase = SecretString::from(passphrase);
-    zxcvbn::zxcvbn(passphrase.expose_secret(), &[]).score().into()
+    zxcvbn::zxcvbn(passphrase.expose_secret(), &[])
+        .score()
+        .into()
 }
 
 /// Unlocks an existing encrypted profile or initializes a brand-new profile with Argon2id.
@@ -729,11 +732,12 @@ fn spawn_network_loops(
                 if let Some(ref mut unlocked) = *prof_guard {
                     match unlocked.engine.process_incoming_wire_frame(&frame) {
                         Ok(action) => {
-                            let reconnect = matches!(
+                            let keys_changed = matches!(
                                 action,
                                 crate::engine::InboundAction::ReconnectApplied { .. }
+                                    | crate::engine::InboundAction::TransportKeyRotated { .. }
                             );
-                            (true, reconnect)
+                            (true, keys_changed)
                         }
                         Err(e) => {
                             warn!(error = %e, "ignored invalid inbound frame");
@@ -1507,16 +1511,20 @@ async fn flush_unlocked(
     transport: &Arc<SubrosaTransport>,
 ) -> Result<crate::queue::QueueBatchStats> {
     let mut total = crate::queue::QueueBatchStats::default();
-    for _ in 0..MAX_FLUSH_PASSES {
+    for pass in 0..MAX_FLUSH_PASSES {
         let now = current_unix_ts();
         let prepared = {
             let mut guard = session().profile.lock().await;
             let Some(ref mut unlocked) = *guard else {
                 break;
             };
-            let _ = unlocked
-                .engine
-                .maintain_outer_transport_keys(unlocked.keystore.as_ref(), now);
+            if pass == 0
+                && let Err(err) = unlocked
+                    .engine
+                    .maintain_outer_transport_keys(unlocked.keystore.as_ref(), now)
+            {
+                warn!(error = %err, "outer transport key maintenance failed");
+            }
             unlocked
                 .engine
                 .storage()
@@ -1629,6 +1637,9 @@ fn sanitize_user_error(err: SubrosaError) -> String {
             }
             "invite_pin_mismatch" | "invite_binding_mismatch" => {
                 "Sicherheitswarnung: Identitäts-Prüfsumme der Gegenstelle stimmt nicht mit der Einladung überein (abgebrochen).".into()
+            }
+            "stale_invite_certificate" => {
+                "Die Geräteidentität wurde seit dem Abruf aktualisiert. Bitte die Einladung erneut abrufen.".into()
             }
             "missing compact invite prefix" => {
                 "Dieses Einladungsformat wird nicht unterstützt. Bitte eine neue QR-Einladung anfordern.".into()
