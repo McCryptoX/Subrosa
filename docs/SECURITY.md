@@ -206,7 +206,7 @@ ciphertext = AES-256-GCM.Seal(
 
 ## 7. Blueprint: Reproduzierbare Builds & Unabhängige Release-Signierung (Phase 2 / Pre-Beta)
 
-**Stand:** Der Release-Workflow für Developer-ID-Signatur, Notarisierung und Sigstore-Build-Provenance (Stufe 2b und 3) ist vorbereitet, aber noch nicht aktiv: Im Repository fehlen Zertifikat und Apple-Zugangsdaten. Die veröffentlichten macOS-Builds sind deshalb nur ad hoc signiert. Der Windows-Installer und das Linux-AppImage sind nicht signiert. Keiner der Downloads hat eine Attestation. `SHA256SUMS.txt` auf derselben Release-Seite schützt nur vor Übertragungsfehlern, nicht vor einem kompromittierten Release-Account oder Build-Runner. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und `minisign`:
+**Stand:** Der Release-Workflow für Developer-ID-Signatur, Notarisierung und Sigstore-Build-Provenance (Stufe 2b und 3) ist vorbereitet, aber noch nicht aktiv: Im Repository fehlen Zertifikat und Apple-Zugangsdaten. Die veröffentlichten macOS-Builds sind deshalb nur ad hoc signiert. Der Windows-Installer und das Linux-AppImage sind nicht signiert. Keiner der Downloads hat eine Attestation. Seit `v0.1.0-alpha.7` ist jede Release-Datei offline mit `minisign` signiert (siehe Punkt 2). Das schützt vor einem übernommenen GitHub-Konto, nicht aber vor einem kompromittierten Build-Runner, weil Windows und Linux in der CI gebaut werden. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und Attestations:
 
 1. **Deterministische Build-Umgebung (Reproducible Builds):**
    - Gepinnte Toolchain-Manifeste (`rust-toolchain.toml` mit exakter Rust-Version + fest gepinnter Flutter-SDK-Commit in CI) und erzwungenes `cargo build --release --locked`.
@@ -219,9 +219,9 @@ ciphertext = AES-256-GCM.Seal(
    - Deterministische Archivierung ohne Dateisystem-Extended-Attributes und mit normierten Mtimes (`find Subrosa.app -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} + && zip -r -X Subrosa-macos-arm64.zip Subrosa.app`), sodass unabhängige Dritte denselben SHA-256-Digest reproduzieren können.
 
 2. **Zweistufige Artefakt-Signierung (`minisign` + GitHub Sigstore Provenance):**
-   - **Offline-`minisign`-Schlüssel (Hardware-/Air-Gapped-Signatur):** Ein dedizierter Ed25519-Release-Public-Key wird direkt im Git-Repository (`docs/release-minisign.pub`) sowie in Release-Dokumenten gepinnt. Jedes Release veröffentlicht `SHA256SUMS.txt.minisig` und `Subrosa-macos-arm64.zip.minisig`, prüfbar ohne Vertrauen in GitHub-Webserver:
+   - **Offline-`minisign`-Schlüssel (umgesetzt seit `v0.1.0-alpha.7`):** Ein eigener Release-Schlüssel mit SLH-DSA (FIPS 205, post-quanten-sicher, minisign ≥ 2.0) ist in `docs/release-minisign.pub` und im README festgeschrieben (ID `60E0A841EE85C026`). Der geheime Schlüssel liegt passwortgeschützt nur auf dem Rechner des Maintainers, nie in GitHub oder der CI. `scripts/sign_release.sh` prüft zuerst `SHA256SUMS.txt`, signiert dann alle Release-Dateien und prüft jede Signatur gegen den festgeschriebenen Schlüssel. Jedes Release enthält zu jeder Datei eine `.minisig2`-Datei, prüfbar ohne Vertrauen in GitHub:
      ```zsh
-     minisign -Vm Subrosa-macos-arm64.zip -P <PINNED_MINISIGN_PUBKEY>
+     minisign -Vm Subrosa-macos-arm64.zip -P U0wmwIXuQajgYAxuD3V24bbal5ZT+EwUyKiY3sU2AsE38z/lVJc43gPF
      ```
    - **CI Build Provenance Attestations (Sigstore OIDC, für macOS vorbereitet):** Der Release-Workflow erzeugt über `actions/attest` (`permissions: id-token: write, attestations: write`) ein im öffentlichen Sigstore-Transparency-Log (`Rekor`) verankertes SLSA-Provenance-Zertifikat, prüfbar per:
      ```zsh

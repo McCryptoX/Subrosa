@@ -31,6 +31,7 @@
   <a href="#download-für-macos-apple-silicon">Download macOS</a> &nbsp;·&nbsp;
   <a href="#download-für-windows-x64">Download Windows</a> &nbsp;·&nbsp;
   <a href="#download-für-linux-x86_64">Download Linux</a> &nbsp;·&nbsp;
+  <a href="#downloads-prüfen-minisign">Downloads prüfen</a> &nbsp;·&nbsp;
   <a href="#funktionen">Funktionen</a> &nbsp;·&nbsp;
   <a href="#architektur">Architektur</a> &nbsp;·&nbsp;
   <a href="#kryptographie">Kryptographie</a> &nbsp;·&nbsp;
@@ -52,6 +53,26 @@
 
 > [!IMPORTANT]
 > Ab `v0.1.0-alpha.4` gilt das Geräte-Zertifikat `DeviceCert` v3. Kontakte aus älteren Alpha-Versionen sind damit nicht mehr erreichbar: Beide Seiten aktualisieren und tauschen eine neue Einladung aus.
+
+## Downloads prüfen (minisign)
+
+Ab `v0.1.0-alpha.7` ist jede Release-Datei mit einem Offline-Schlüssel signiert. Die Signatur liegt als `.minisig2`-Datei daneben. Signiert wird post-quanten-sicher mit SLH-DSA (FIPS 205). Der geheime Schlüssel liegt nur offline beim Maintainer, nie in GitHub oder der CI. Eine gültige Signatur zeigt also, dass die Datei vom Maintainer stammt, auch wenn das GitHub-Konto übernommen wurde.
+
+Öffentlicher Schlüssel (ID `60E0A841EE85C026`, auch in [`docs/release-minisign.pub`](docs/release-minisign.pub)):
+
+```text
+U0wmwIXuQajgYAxuD3V24bbal5ZT+EwUyKiY3sU2AsE38z/lVJc43gPF
+```
+
+Gleiche diesen Schlüssel am besten einmal persönlich oder über einen zweiten Kanal ab. Steht hier plötzlich ein anderer Schlüssel, ist Vorsicht angebracht.
+
+Zum Prüfen brauchst du [minisign](https://github.com/jedisct1/minisign) **ab Version 2.0** (macOS: `brew install minisign`; Windows und Linux: Programmdatei aus den minisign-Releases). Lege die Datei und ihre `.minisig2`-Datei in denselben Ordner:
+
+```bash
+minisign -Vm Subrosa-macos-arm64.zip -P U0wmwIXuQajgYAxuD3V24bbal5ZT+EwUyKiY3sU2AsE38z/lVJc43gPF
+```
+
+Bei Erfolg meldet minisign `Signature and comment signature verified` und zeigt `Trusted comment: Subrosa <Version>`. Prüfe, dass dort die erwartete Version steht.
 
 ---
 
@@ -196,7 +217,7 @@ Ziel sind die Algorithmen nach **NSA CNSA 2.0**, kombiniert mit hybridem Schlüs
 1. **Tor-Schicht und Onion-Hosting vor 1.0:** Alle Ende-zu-Ende-Inhalte, Handshakes und Geräte-Zertifikate sind post-quanten-geschützt (`ML-KEM-1024` + `ML-DSA-87`). Die Tor-Relays selbst (`arti-client 0.49.0`) nutzen aber weiterhin klassisches `Curve25519` / `Ed25519` (`ntor`). `vanguards` und `hs-pow-full` sind aktiv, das Onion-Service-Hosting von Arti (`experimental-api`) ist jedoch noch vor Version 1.0.
 2. **Vorabversionen, experimentelle Entwürfe, kein Audit:** Subrosa nutzt `openmls 0.10.0-rc.1` und den experimentellen Codepunkt `0x0906`, bis `0.10.0` final und die IANA-Registrierung vorliegen (14-Tage-Regel in [`docs/SECURITY.md`](docs/SECURITY.md)). Es gibt **keine** FIPS-140-3-Validierung und kein externes Sicherheitsaudit; ACVP-/KAT-Testvektoren und `cargo-fuzz` fehlen noch. Drei transitive Sicherheitshinweise sind in [`.cargo/audit.toml`](.cargo/audit.toml) dokumentiert.
 3. **Schlüsselspeicher der Phase 1:** Die lokale Datenbank wird über `Argon2id` und dein Passwort geschützt (unter macOS optional im Schlüsselbund gemerkt). Das schützt **nicht** vor GPU-Angriffen auf schwache Passwörter, aktiver Schadsoftware, Keyloggern oder dem Auslesen des Arbeitsspeichers bei entsperrter App. Hardware-gestützte Schlüssel (`Secure Enclave`, `StrongBox`, `TPM`) sind für Phase 2 geplant.
-4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer und das Linux-AppImage werden von der CI gebaut, sind aber ebenfalls nicht signiert. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
+4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer und das Linux-AppImage werden von der CI gebaut, sind aber ebenfalls nicht signiert. Seit `v0.1.0-alpha.7` trägt jede Release-Datei eine `minisign`-Signatur (SLH-DSA) mit einem Offline-Schlüssel, siehe [Downloads prüfen](#downloads-prüfen-minisign). Sie schützt vor einem übernommenen GitHub-Konto, aber nicht vor einem kompromittierten Rechner des Maintainers. Reproduzierbare Builds sind geplant.
 5. **Sichtbare Felder der äußeren Hülle:** Wer den Transportschlüssel des Empfängers besitzt (der Empfänger selbst oder jemand mit Zugriff auf dessen Gerät), sieht die Routing-Felder der äußeren Hülle: Konto- und Geräte-ID des Absenders, Chat-ID, Nachrichten-ID und MLS-Epoche. Inhalte, Anzeigenamen und Zeitstempel bleiben in MLS.
 6. **Mobilgeräte und Backups:** Ohne zentrale Push-Server (APNs/FCM) ist ständige Erreichbarkeit im Hintergrund unter iOS und Android durch die Energiesparregeln der Systeme begrenzt. Eine Wiederherstellung aus `*.subrosa-backup` übernimmt den `onion_identity_seed` und ist nur zum **Ersetzen eines Geräts** gedacht. Laufen altes und wiederhergestelltes Gerät gleichzeitig, kollidieren ihre Onion-Adressen; mehrere Geräte pro Konto brauchen eigene Adressen und sind für Phase 2 geplant.
 7. **Dateien:** Inhalt, Name und Typ einer Datei sind Ende-zu-Ende-verschlüsselt, und jeder Frame hat dieselbe Größenklasse wie eine Textnachricht. Wer den Netzverkehr beobachtet, sieht aber, dass über längere Zeit viele Frames fließen, und kann daraus grob auf die Dateigröße schließen. Subrosa öffnet und analysiert empfangene Dateien nicht. Nach „Speichern unter …“ liegt die Datei unverschlüsselt auf dem Datenträger; Dateien von Kontakten können beim Öffnen in anderen Programmen gefährlich sein.
@@ -229,6 +250,7 @@ Subrosa/
 │   ├── test/widget_test.dart               # Oberflächen- und Benennungstests
 │   └── lib/                                # main, desktop_shell, rust_loader, bridge/, screens/, widgets/
 ├── scripts/build_macos_adhoc.sh            # Lokaler macOS-Build mit otool-Prüfung, Ad-hoc-Signatur und ZIP
+├── scripts/sign_release.sh                 # Signiert Release-Dateien offline mit minisign
 ├── scripts/subrosa-windows.iss             # Inno-Setup-Skript für den Windows-Installer
 └── docs/                                   # ARCHITECTURE.md, SECURITY.md und Grafiken
 ```

@@ -65,6 +65,7 @@ Subrosa/
 │       └── widgets/                   # dialogs.dart, connection_monitor_dialog.dart
 ├── scripts/
 │   ├── build_macos_adhoc.sh           # Release-Build, otool-Portabilitätscheck, Ad-hoc-Codesign & ZIP
+│   ├── sign_release.sh                # Offline-Signatur aller Release-Dateien mit minisign (SLH-DSA)
 │   └── subrosa-windows.iss            # Inno-Setup-Skript für den Windows-Installer
 ├── dist/                              # Lokale Build-Ausgabe (`Subrosa-macos-arm64.zip`, gitignored)
 └── docs/
