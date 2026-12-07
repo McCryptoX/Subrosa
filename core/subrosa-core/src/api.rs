@@ -1949,6 +1949,44 @@ pub async fn export_file(id: String, path: String) -> std::result::Result<(), St
     .map_err(|_| FILE_IO_ERROR.to_owned())
 }
 
+/// Löscht Nachrichten nur auf diesem Gerät.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+pub async fn delete_messages_locally(
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> std::result::Result<(), String> {
+    with_engine(|engine| engine.delete_messages_locally(&conversation_id, &message_ids))
+        .await
+        .map(|_| ())
+}
+
+/// Löscht Nachrichten bei allen Teilnehmern. Noch nicht verschickte Kopien werden
+/// zurückgerufen. In Gruppen nur eigene Nachrichten.
+///
+/// # Errors
+/// Meldet unzulässige Nachrichten oder Datenbankfehler.
+pub async fn delete_messages_for_everyone(
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> std::result::Result<(), String> {
+    with_engine(|engine| engine.delete_for_everyone(&conversation_id, &message_ids, false))
+        .await?;
+    trigger_background_flush();
+    Ok(())
+}
+
+/// Leert den Verlauf eines Chats zu zweit auf beiden Geräten, einschließlich Dateien.
+///
+/// # Errors
+/// Nur im Chat zu zweit möglich.
+pub async fn clear_chat_for_everyone(conversation_id: String) -> std::result::Result<(), String> {
+    with_engine(|engine| engine.delete_for_everyone(&conversation_id, &[], true)).await?;
+    trigger_background_flush();
+    Ok(())
+}
+
 /// Lists all messages inside a conversation in chronological order.
 ///
 /// # Errors
@@ -2376,7 +2414,7 @@ fn sanitize_transport_error(detail: &str) -> String {
 
 fn sanitize_user_error(err: SubrosaError) -> String {
     match err {
-        SubrosaError::FileTransfer(msg) => msg.to_owned(),
+        SubrosaError::FileTransfer(msg) | SubrosaError::Rejected(msg) => msg.to_owned(),
         SubrosaError::Crypto(msg) if msg.contains("root key mismatch") => {
             "Sicherheitswarnung: Diese Einladung gibt sich als bekannter Kontakt aus, \
              verwendet aber eine andere Identität. Der Vorgang wurde abgebrochen."

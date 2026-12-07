@@ -7,7 +7,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `endpoint_status`, `fallback_watchdog`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `effective_network_config`, `endpoint_status`, `fallback_watchdog`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -334,6 +334,40 @@ Future<void> removeFile({required String id}) =>
 /// Die Übertragung muss vollständig sein und das Ziel beschreibbar.
 Future<void> exportFile({required String id, required String path}) =>
     RustLib.instance.api.crateApiExportFile(id: id, path: path);
+
+/// Löscht Nachrichten nur auf diesem Gerät.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+Future<void> deleteMessagesLocally({
+  required String conversationId,
+  required List<String> messageIds,
+}) => RustLib.instance.api.crateApiDeleteMessagesLocally(
+  conversationId: conversationId,
+  messageIds: messageIds,
+);
+
+/// Löscht Nachrichten bei allen Teilnehmern. Noch nicht verschickte Kopien werden
+/// zurückgerufen. In Gruppen nur eigene Nachrichten.
+///
+/// # Errors
+/// Meldet unzulässige Nachrichten oder Datenbankfehler.
+Future<void> deleteMessagesForEveryone({
+  required String conversationId,
+  required List<String> messageIds,
+}) => RustLib.instance.api.crateApiDeleteMessagesForEveryone(
+  conversationId: conversationId,
+  messageIds: messageIds,
+);
+
+/// Leert den Verlauf eines Chats zu zweit auf beiden Geräten, einschließlich Dateien.
+///
+/// # Errors
+/// Nur im Chat zu zweit möglich.
+Future<void> clearChatForEveryone({required String conversationId}) => RustLib
+    .instance
+    .api
+    .crateApiClearChatForEveryone(conversationId: conversationId);
 
 /// Lists all messages inside a conversation in chronological order.
 ///

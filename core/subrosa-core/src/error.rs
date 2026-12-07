@@ -66,6 +66,10 @@ pub enum SubrosaError {
     #[error("{0}")]
     FileTransfer(&'static str),
 
+    /// Vom Nutzer auslösbare, verständliche Ablehnung.
+    #[error("{0}")]
+    Rejected(&'static str),
+
     /// Filesystem or OS I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

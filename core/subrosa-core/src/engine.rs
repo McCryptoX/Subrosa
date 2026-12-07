@@ -2,6 +2,8 @@
 //! (`RootIdentityKey` + `DeviceCert`), single-use Zero-Metadata invites, encrypted backups
 //! + silent re-sync, MLS (`X-Wing`), PQ-hybrid envelopes, offline queue, and Arti transport.
 
+mod deletion;
+pub use deletion::TOMBSTONE_TTL_SECS;
 pub(crate) mod file_transfer;
 
 use std::collections::{BTreeSet, HashMap};
@@ -209,11 +211,21 @@ pub enum WireEnvelope {
         /// Known conversation UUIDs shared with the recipient.
         conversation_ids: Vec<String>,
     },
+    /// MLS-authentifiziertes Löschen von Nachrichten bzw. des Verlaufs für alle Teilnehmer.
+    MessageDelete {
+        /// Chat-ID.
+        conversation_id: String,
+        /// MLS-Ciphertext mit der Löschanweisung.
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// Result of processing an inbound wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAction {
+    /// Nachrichten oder der Verlauf eines Chats wurden auf Wunsch eines Teilnehmers gelöscht.
+    MessagesDeleted(String),
     FileTransferUpdated,
     /// Joined a conversation group from a Welcome message.
     JoinedConversation(String),
@@ -2861,6 +2873,10 @@ impl SubrosaEngine {
                 sender_account_id,
                 device_cert,
             } => self.handle_inbound_transport_key_update(&sender_account_id, &device_cert, now),
+            WireEnvelope::MessageDelete {
+                conversation_id,
+                ciphertext,
+            } => self.handle_inbound_delete(&provider, &conversation_id, &ciphertext),
             WireEnvelope::ReadReceipt {
                 conversation_id,
                 mls_ciphertext_b64,
@@ -3772,6 +3788,9 @@ impl SubrosaEngine {
                 if self.storage.get_message(&message_id)?.is_some() {
                     return Err(SubrosaError::Serialization("conflicting message ID"));
                 }
+                if self.consume_tombstone(conversation_id, &message_id, &sender_device_id)? {
+                    return Ok(InboundAction::MessagesDeleted(conversation_id.to_owned()));
+                }
                 self.storage.insert_message(&MessageRecord {
                     message_id: message_id.clone(),
                     conversation_id: conversation_id.to_owned(),
@@ -4158,6 +4177,78 @@ mod tests {
             .storage()
             .connection()
             .query_row("SELECT count(*) FROM file_parts", [], |r| r.get(0))?)
+    }
+
+    /// Liefert alle fälligen Frames und gibt die Ergebnisse zurück.
+    fn deliver_all(source: &SubrosaEngine, target: &SubrosaEngine) -> Result<Vec<InboundAction>> {
+        let batch =
+            crate::queue::prepare_due_outbound_batch(source.storage(), current_unix_ts(), 64)?;
+        let mut actions = Vec::new();
+        for item in batch {
+            actions.push(target.process_incoming_wire_frame(&item.padded_payload)?);
+            source.storage().purge_acked_outbound(&item.queue_id)?;
+        }
+        Ok(actions)
+    }
+
+    fn message_count(engine: &SubrosaEngine, chat: &str) -> Result<usize> {
+        Ok(engine.storage().list_messages(chat)?.len())
+    }
+
+    #[test]
+    fn delete_for_everyone_recalls_unsent_handles_reordering_and_clears_chat() -> Result<()> {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let (mut alice, _) = init_test_engine(a.path(), "A", 'a')?;
+        let (mut bob, ep) = init_test_engine(b.path(), "B", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep)?;
+        let before = message_count(&bob, &chat)?;
+
+        // Zugestellt, dann für alle gelöscht.
+        let first = alice.queue_text_message(&chat, "Erste")?;
+        deliver_all(&alice, &bob)?;
+        assert_eq!(message_count(&bob, &chat)?, before + 1);
+        alice.delete_for_everyone(&chat, std::slice::from_ref(&first), false)?;
+        assert_eq!(
+            deliver_all(&alice, &bob)?,
+            [InboundAction::MessagesDeleted(chat.clone())]
+        );
+        assert_eq!(message_count(&bob, &chat)?, before);
+        assert!(alice.storage().get_message(&first)?.is_none());
+
+        // Noch nicht verschickt: Die Nachricht verlässt das Gerät nie.
+        let unsent = alice.queue_text_message(&chat, "Zurückrufen")?;
+        alice.delete_for_everyone(&chat, std::slice::from_ref(&unsent), false)?;
+        let frames = deliver_all(&alice, &bob)?;
+        assert_eq!(frames, [InboundAction::MessagesDeleted(chat.clone())]);
+        assert_eq!(message_count(&bob, &chat)?, before);
+
+        // Unterwegs: Die Löschanweisung überholt die Nachricht.
+        let racing = alice.queue_text_message(&chat, "Überholt")?;
+        let in_flight =
+            crate::queue::prepare_due_outbound_batch(alice.storage(), current_unix_ts(), 64)?;
+        assert_eq!(in_flight.len(), 1);
+        alice.delete_for_everyone(&chat, std::slice::from_ref(&racing), false)?;
+        deliver_all(&alice, &bob)?;
+        assert_eq!(
+            bob.process_incoming_wire_frame(&in_flight[0].padded_payload)?,
+            InboundAction::MessagesDeleted(chat.clone())
+        );
+        assert!(bob.storage().get_message(&racing)?.is_none());
+
+        // Im Chat zu zweit darf Bob Alices Nachricht löschen und den Verlauf leeren.
+        let foreign = alice.queue_text_message(&chat, "Von Alice")?;
+        deliver_all(&alice, &bob)?;
+        bob.delete_for_everyone(&chat, std::slice::from_ref(&foreign), false)?;
+        deliver_all(&bob, &alice)?;
+        assert!(alice.storage().get_message(&foreign)?.is_none());
+        alice.queue_text_message(&chat, "Noch eine")?;
+        deliver_all(&alice, &bob)?;
+        bob.delete_for_everyone(&chat, &[], true)?;
+        deliver_all(&bob, &alice)?;
+        assert_eq!(message_count(&alice, &chat)?, 0);
+        assert_eq!(message_count(&bob, &chat)?, 0);
+        Ok(())
     }
 
     #[test]

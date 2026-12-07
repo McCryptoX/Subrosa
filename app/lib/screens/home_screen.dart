@@ -423,6 +423,77 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _messageMenu(
+    api.MessageDto msg,
+    Offset position,
+    bool canDeleteForAll,
+  ) async {
+    final String? chat = _selectedConversationId;
+    final String? choice = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        position.dx,
+        position.dy,
+        position.dx,
+        position.dy,
+      ),
+      items: <PopupMenuEntry<String>>[
+        const PopupMenuItem<String>(value: 'me', child: Text('Für mich löschen')),
+        if (canDeleteForAll)
+          const PopupMenuItem<String>(value: 'all', child: Text('Für alle löschen')),
+      ],
+    );
+    if (choice == null || chat == null) return;
+    try {
+      if (choice == 'all') {
+        await api.deleteMessagesForEveryone(
+          conversationId: chat,
+          messageIds: <String>[msg.messageId],
+        );
+      } else {
+        await api.deleteMessagesLocally(
+          conversationId: chat,
+          messageIds: <String>[msg.messageId],
+        );
+      }
+      await _refreshAll();
+    } catch (error) {
+      if (mounted) setState(() => _bannerMessage = error.toString());
+    }
+  }
+
+  Future<void> _clearChatForBoth(String chat) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: const Text('Verlauf für beide leeren?'),
+        content: const Text(
+          'Alle Nachrichten und Dateien dieses Chats werden auf beiden Geräten gelöscht, '
+          'auf dem anderen Gerät, sobald es erreichbar ist. Das lässt sich nicht rückgängig machen. '
+          'Bereits gespeicherte Kopien und Screenshots bleiben bestehen.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Für beide leeren'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await api.clearChatForEveryone(conversationId: chat);
+      _pageCursors.clear();
+      await _refreshAll();
+    } catch (error) {
+      if (mounted) setState(() => _bannerMessage = error.toString());
+    }
+  }
+
   static String _formatBytes(BigInt bytes) {
     final value = bytes.toDouble();
     if (value < 1024) return '${bytes.toInt()} Byte';
@@ -1008,6 +1079,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       )
                     : const Icon(Icons.sync),
               ),
+              if (conversation.uiKind == 'direct')
+                IconButton(
+                  tooltip: 'Verlauf für beide leeren',
+                  onPressed: () => _clearChatForBoth(conversation.conversationId),
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                ),
             ],
           ),
         ),
@@ -1089,7 +1166,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   itemCount: _messages.length,
                   itemBuilder: (BuildContext ctx, int idx) {
                     final api.MessageDto msg = _messages[idx];
-                    return _MessageBubble(
+                    final bool canDeleteForAll =
+                        conversation.uiKind == 'direct' || msg.isOutgoing;
+                    return GestureDetector(
+                      onSecondaryTapDown: (TapDownDetails d) =>
+                          _messageMenu(msg, d.globalPosition, canDeleteForAll),
+                      onLongPressStart: (LongPressStartDetails d) =>
+                          _messageMenu(msg, d.globalPosition, canDeleteForAll),
+                      child: _MessageBubble(
                       message: msg,
                       showSenderName:
                           conversation.uiKind == 'group' && !msg.isOutgoing,
@@ -1097,6 +1181,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       onRetry: () => _retryOutgoing(msg.messageId),
                       onResolvePaused: (bool resend) =>
                           _resolvePaused(msg.messageId, resend),
+                    ),
                     );
                   },
                 ),

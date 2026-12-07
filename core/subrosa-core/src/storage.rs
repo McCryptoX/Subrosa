@@ -554,6 +554,15 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         apply_sql_migration(&tx, 9, include_str!("../migrations/0009_network_fallback.sql"), false)?;
         tx.commit()?;
     }
+    if !is_migration_applied(conn, 10)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 10, include_str!("../migrations/0010_message_tombstones.sql"), false)?;
+        tx.commit()?;
+    }
+    conn.execute(
+        "DELETE FROM message_tombstones WHERE created_at < ?1",
+        [current_unix_ts() - crate::engine::TOMBSTONE_TTL_SECS],
+    )?;
     // Eine beim Beenden unterbrochene Vorbereitung wurde nie angeboten und ist wertlos.
     conn.execute("DELETE FROM file_transfers WHERE state = 'preparing'", [])?;
     Ok(())

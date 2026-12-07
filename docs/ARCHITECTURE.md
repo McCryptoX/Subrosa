@@ -87,7 +87,7 @@ Subrosa/
 
 ---
 
-## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0008`)
+## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0010`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
    - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
@@ -106,6 +106,10 @@ Subrosa/
 6. **`0007_file_transfers.sql` / `0008_file_transfers_v2.sql` (Dateien im Direktchat):**
    - `file_transfers` (Zustand, Fortschritt, Dateischlüssel), `file_parts` (verschlüsselte Teile zu 24 KiB), `file_frame_receipts` (Erkennung wiederholter Frames) und `file_queue` (Zuordnung eingereihter Frames für den Abbruch).
    - `0008` ersetzt die Tabellen aus `0007` (Protokoll v1 aus einer Testversion) durch Protokoll v2 mit Fenster und Abbruch. Logik in `engine/file_transfer.rs`, etappenweise Vorbereitung und Export in `api.rs`. Details in [`SECURITY.md`](SECURITY.md#dateitransfer-im-direktchat).
+7. **`0009_network_fallback.sql` (Automatische Brücken):**
+   - Verhalten bei blockiertem Tor (`off`, `ask`, `auto`) und zuletzt funktionierender Ausweich-Modus.
+8. **`0010_message_tombstones.sql` (Löschen für alle):**
+   - Grabsteine für Löschanweisungen, die vor ihrer Nachricht eintreffen. Logik in `engine/deletion.rs`.
 
 ---
 
