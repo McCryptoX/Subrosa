@@ -16,7 +16,7 @@ Danke für dein Interesse an **Subrosa**. Subrosa ist ein Post-Quanten-Messenger
    - `unsafe_code = "deny"` für allen handgeschriebenen Rust-Code (`frb_generated` ist in `lib.rs` isoliert).
    - `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`.
 4. **Neutrale Benennung in Oberfläche und App-Paket:**
-   - Verwende `tor`, `onion`, `crypto`, `secret` oder `vault` niemals in sichtbaren Texten der Flutter-Oberfläche, im App-Namen, in Bundle-IDs oder in Swift-/Plist-Texten des macOS-Runners.
+   - Verwende `tor`, `onion`, `crypto`, `secret` oder `vault` niemals in sichtbaren Texten der Flutter-Oberfläche, im App-Namen, in Bundle-IDs oder in Swift-/Plist-Texten des macOS-Runners oder in den Dateien des Linux-Runners.
 5. **Text und Dateien, keine Medien-Parser:**
    - Subrosa überträgt Textnachrichten und, im Direktchat, Dateien bis 100 MiB. Dateien bleiben für den Kern reine Bytes: keine Vorschau, kein automatisches Öffnen, keine Bild-, Audio- oder Video-Parser, keine Link-Vorschauen und keine WebViews.
 6. **Protokolländerungen:**
@@ -47,7 +47,9 @@ grep -rniE '\b(tor|onion|crypto|secret|vault)\b' \
   app/lib/widgets \
   app/macos/Runner/Info.plist \
   app/macos/Runner/AppDelegate.swift \
-  app/macos/Runner/MainFlutterWindow.swift && exit 1 || true
+  app/macos/Runner/MainFlutterWindow.swift \
+  app/linux/CMakeLists.txt \
+  app/linux/runner && exit 1 || true
 ```
 
 Wenn du die Signaturen in `core/subrosa-core/src/api.rs` änderst, erzeuge die FFI-Bindings neu und committe die generierten Rust- und Dart-Dateien gemeinsam:

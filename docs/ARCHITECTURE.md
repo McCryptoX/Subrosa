@@ -18,7 +18,8 @@ Subrosa/
 ├── .github/workflows/
 │   ├── ci.yml                         # Automatisierte CI für Clippy, Rust-Tests, Audit, Flutter & OpSec
 │   ├── release-macos.yml              # macOS-Release mit Developer ID (Secrets nötig)
-│   └── build-windows.yml              # Windows-x64-Installer
+│   ├── build-windows.yml              # Windows-x64-Installer
+│   └── build-linux.yml                # Linux-AppImage (x86_64)
 ├── flutter_rust_bridge.yaml           # FRB v2 Codegen-Konfiguration
 ├── core/
 │   └── subrosa-core/                  # 100 % Krypto-, MLS-, Transport-, Queue- & DB-Logik (Rust)
@@ -47,7 +48,7 @@ Subrosa/
 │           ├── engine.rs              # Orchestrierung (1:1, Gruppen, Löschung, Quittungen, Re-Sync)
 │           ├── api.rs                 # Zustandsbehaftete FRB-FFI-Fassade (ohne Secrets/.onion-Leaks)
 │           └── frb_generated.rs       # Automatisch generierte FFI-Brücke
-├── app/                               # Dünne Flutter-UI (`macos`, `ios`, `android`, `windows`)
+├── app/                               # Dünne Flutter-UI (`macos`, `ios`, `android`, `windows`, `linux`)
 │   ├── README.md                      # Build-, SUBROSA_DATA_DIR- & Zweit-Mac-Anleitung
 │   ├── pubspec.yaml                   # Nur flutter_rust_bridge, path_provider, material_ui
 │   ├── macos/Runner/
@@ -58,7 +59,7 @@ Subrosa/
 │   └── lib/
 │       ├── main.dart                  # Einstiegspunkt, Dark-Theme, Profilpfad-Auflösung
 │       ├── desktop_shell.dart         # MethodChannel-Anbindung an macOS Keychain & Menüleiste
-│       ├── rust_loader.dart           # Lädt libsubrosa_core.dylib (macOS) bzw. subrosa_core.dll (Windows)
+│       ├── rust_loader.dart           # Lädt libsubrosa_core.dylib (macOS), subrosa_core.dll (Windows) bzw. lib/libsubrosa_core.so (Linux)
 │       ├── bridge/                    # Generierte Dart-Bindings (flutter_rust_bridge)
 │       ├── screens/                   # unlock_screen.dart, home_screen.dart
 │       └── widgets/                   # dialogs.dart, connection_monitor_dialog.dart

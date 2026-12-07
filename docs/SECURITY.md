@@ -11,7 +11,7 @@
   - Rust-Crate / Library: `subrosa-core` / `subrosa_core`
   - Flutter-Paket / Prozess: `subrosa_app`
   - Bundle-ID / Application-ID: `org.subrosa.app`
-  - Gebündeltes Pluggable-Transport-Binary in macOS-Bundles: `Contents/Resources/subrosa-pt`
+  - Gebündeltes Pluggable-Transport-Binary in macOS-Bundles: `Contents/Resources/subrosa-pt`; unter Windows und Linux liegt `subrosa-pt` neben der Programmdatei
 - **Verbotene Begriffe in Namen & UI:** Wörter wie *Tor*, *Onion*, *Crypto*, *Secret* oder *Vault* werden weder im App-Namen noch in Binary-/Prozessnamen, Bundle-IDs oder nutzersichtbaren UI-Titeln/Labels verwendet.
 - **Zero-Secret-Logging (auch in Debug-Builds):**
   - Workspace-Lints setzen `unsafe_code = "deny"` (harter Fehler für gesamten handgeschriebenen Rust-Code; ein lokales `#[allow(...)]` gilt ausschließlich für das generierte Modul `frb_generated`) sowie `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`.
@@ -206,7 +206,7 @@ ciphertext = AES-256-GCM.Seal(
 
 ## 7. Blueprint: Reproduzierbare Builds & Unabhängige Release-Signierung (Phase 2 / Pre-Beta)
 
-**Stand:** Der Release-Workflow für Developer-ID-Signatur, Notarisierung und Sigstore-Build-Provenance (Stufe 2b und 3) ist vorbereitet, aber noch nicht aktiv: Im Repository fehlen Zertifikat und Apple-Zugangsdaten. Die veröffentlichten macOS-Builds sind deshalb nur ad hoc signiert. Der Windows-Installer ist nicht signiert. Keiner der beiden Downloads hat eine Attestation. `SHA256SUMS.txt` auf derselben Release-Seite schützt nur vor Übertragungsfehlern, nicht vor einem kompromittierten Release-Account oder Build-Runner. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und `minisign`:
+**Stand:** Der Release-Workflow für Developer-ID-Signatur, Notarisierung und Sigstore-Build-Provenance (Stufe 2b und 3) ist vorbereitet, aber noch nicht aktiv: Im Repository fehlen Zertifikat und Apple-Zugangsdaten. Die veröffentlichten macOS-Builds sind deshalb nur ad hoc signiert. Der Windows-Installer und das Linux-AppImage sind nicht signiert. Keiner der Downloads hat eine Attestation. `SHA256SUMS.txt` auf derselben Release-Seite schützt nur vor Übertragungsfehlern, nicht vor einem kompromittierten Release-Account oder Build-Runner. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und `minisign`:
 
 1. **Deterministische Build-Umgebung (Reproducible Builds):**
    - Gepinnte Toolchain-Manifeste (`rust-toolchain.toml` mit exakter Rust-Version + fest gepinnter Flutter-SDK-Commit in CI) und erzwungenes `cargo build --release --locked`.

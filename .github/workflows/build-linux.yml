@@ -1,0 +1,131 @@
+name: Build Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Oldest supported runner, so the AppImage runs on older glibc versions too.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo 'Invalid Subrosa release version'; exit 1; }
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libstdc++-12-dev file desktop-file-utils xvfb
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build native library
+        run: cargo build --locked --release -p subrosa-core
+
+      - name: Build Flutter application
+        working-directory: app
+        run: |
+          flutter config --enable-linux-desktop
+          flutter pub get --enforce-lockfile
+          flutter build linux --release --no-pub
+
+      - name: Assemble AppDir
+        env:
+          CGO_ENABLED: '0'
+          GOBIN: ${{ runner.temp }}/subrosa-tools
+        run: |
+          set -euo pipefail
+          appdir="$RUNNER_TEMP/Subrosa.AppDir"
+          bundle="$appdir/subrosa"
+          mkdir -p "$appdir"
+          cp -a app/build/linux/x64/release/bundle "$bundle"
+          cp target/release/libsubrosa_core.so "$bundle/lib/"
+
+          lyrebird='gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird'
+          lyrebird_version='v0.0.0-20261201155143-0332f937b740'
+          go install -trimpath "$lyrebird/cmd/lyrebird@$lyrebird_version"
+          cp "$GOBIN/lyrebird" "$bundle/subrosa-pt"
+          cp "$(go env GOMODCACHE)/$lyrebird@$lyrebird_version/LICENSE" "$bundle/LICENSE-lyrebird.txt"
+          cp LICENSE-MIT LICENSE-APACHE "$bundle/"
+
+          cp app/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png "$appdir/subrosa.png"
+          ln -s subrosa.png "$appdir/.DirIcon"
+          cat > "$appdir/subrosa.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Subrosa
+          Comment=Privater Messenger
+          Exec=subrosa
+          Icon=subrosa
+          Categories=Network;InstantMessaging;
+          Terminal=false
+          DESKTOP
+          desktop-file-validate "$appdir/subrosa.desktop"
+          cat > "$appdir/AppRun" <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/subrosa/subrosa" "$@"
+          APPRUN
+          chmod +x "$appdir/AppRun"
+
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          tool="$RUNNER_TEMP/appimagetool"
+          curl -fsSL -o "$tool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$tool"
+          mkdir -p dist/linux
+          ARCH=x86_64 "$tool" --appimage-extract-and-run --no-appstream \
+            "$RUNNER_TEMP/Subrosa.AppDir" dist/linux/Subrosa-linux-x86_64.AppImage
+
+      - name: Verify application startup
+        run: |
+          set -euo pipefail
+          export SUBROSA_DATA_DIR="$RUNNER_TEMP/subrosa-profile-test"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a dist/linux/Subrosa-linux-x86_64.AppImage &
+          app=$!
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$app" 2>/dev/null; then wait "$app" || true; echo 'Subrosa exited early'; exit 1; fi
+            [ -d "$SUBROSA_DATA_DIR" ] && break
+            sleep 1
+          done
+          [ -d "$SUBROSA_DATA_DIR" ] || { echo 'Flutter did not initialize the native core'; exit 1; }
+          kill "$app" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subrosa-linux-x86_64
+          path: dist/linux/Subrosa-linux-x86_64.AppImage
+          if-no-files-found: error

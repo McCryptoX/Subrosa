@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/McCryptoX/Subrosa/releases/latest">
-    <img src="https://img.shields.io/badge/Download-macOS%20%2F%20Windows-10b981?style=flat-square" alt="Subrosa für macOS oder Windows herunterladen" />
+    <img src="https://img.shields.io/badge/Download-macOS%20%2F%20Windows%20%2F%20Linux-10b981?style=flat-square" alt="Subrosa für macOS, Windows oder Linux herunterladen" />
   </a>
   <a href="Cargo.toml">
     <img src="https://img.shields.io/badge/Rust-2024%20(%E2%89%A5%201.92)-111827?style=flat-square&logo=rust" alt="Rust Edition 2024" />
@@ -30,6 +30,7 @@
 <p align="center">
   <a href="#download-für-macos-apple-silicon">Download macOS</a> &nbsp;·&nbsp;
   <a href="#download-für-windows-x64">Download Windows</a> &nbsp;·&nbsp;
+  <a href="#download-für-linux-x86_64">Download Linux</a> &nbsp;·&nbsp;
   <a href="#funktionen">Funktionen</a> &nbsp;·&nbsp;
   <a href="#architektur">Architektur</a> &nbsp;·&nbsp;
   <a href="#kryptographie">Kryptographie</a> &nbsp;·&nbsp;
@@ -46,7 +47,7 @@
 | **Keine zentrale Infrastruktur** | Keine Relay-Server, keine Verzeichnisse, keine Cloud-Backups und keine Push-Dienste (APNs/FCM). Geräte verbinden sich direkt über eingebettete [Arti](https://gitlab.torproject.org/tpo/core/arti)-Onion-Services (Tor v3). |
 | **Keine Registrierungsdaten** | Keine Telefonnummer, keine E-Mail-Adresse, kein globaler Benutzername und kein Zugriff aufs Adressbuch. Konten entstehen vollständig lokal und offline. |
 | **Doppelter Post-Quanten-Schutz** | Innen verschlüsselt MLS nach RFC 9420 Inhalte und Absenderdaten. Außen liegt eine rotierbare Hülle aus `ML-KEM-1024 + X25519` und `AES-256-GCM`, aufgefüllt auf 40-KiB-Blöcke mit zufälligem Zuschlag. |
-| **Dateien im Direktchat** | Auf macOS und Windows bis 100 MiB je Datei, nur zwischen zwei Personen. Der Empfänger nimmt das Angebot an. Unterbrochene Übertragungen setzen beim nächsten fehlenden Teil fort. Keine Vorschau und kein automatisches Öffnen. |
+| **Dateien im Direktchat** | Auf macOS, Windows und Linux bis 100 MiB je Datei, nur zwischen zwei Personen. Der Empfänger nimmt das Angebot an. Unterbrochene Übertragungen setzen beim nächsten fehlenden Teil fort. Keine Vorschau und kein automatisches Öffnen. |
 | **Harte Grenze zwischen Kern und Oberfläche** | Kryptographie, MLS, SQLCipher-Speicher und Netzwerk liegen vollständig in [`core/subrosa-core`](core/subrosa-core). [`app/`](app/) enthält keinerlei Sicherheits- oder Protokolllogik. |
 
 > [!IMPORTANT]
@@ -83,6 +84,18 @@ Get-FileHash .\Subrosa-Setup-windows-x64.exe -Algorithm SHA256
 
 Starte das Installationsprogramm und öffne danach **Subrosa** im Startmenü. Der Installer enthält die Flutter-Laufzeit, die native Bibliothek und den Brücken-Transport. Er ist noch nicht code-signiert, deshalb fragt Windows SmartScreen eventuell nach einer Bestätigung. Automatisches Entsperren über den Schlüsselbund und der Menüleisten-Modus gibt es nur unter macOS.
 
+## Download für Linux (x86_64)
+
+Lade `Subrosa-linux-x86_64.AppImage` und `SHA256SUMS.txt` aus dem [aktuellen Release](https://github.com/McCryptoX/Subrosa/releases/latest). Prüfe die Prüfsumme und mache die Datei ausführbar:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+chmod +x Subrosa-linux-x86_64.AppImage
+./Subrosa-linux-x86_64.AppImage
+```
+
+Das AppImage enthält die Flutter-Laufzeit, die native Bibliothek und den Brücken-Transport. Es braucht eine Distribution mit GTK 3 und mindestens glibc 2.35 (etwa Ubuntu 22.04, Debian 12, Fedora 36 oder neuer). Es ist nicht signiert. Automatisches Entsperren über den Schlüsselbund und der Menüleisten-Modus gibt es nur unter macOS.
+
 ---
 
 ## Funktionen
@@ -116,7 +129,7 @@ Starte das Installationsprogramm und öffne danach **Subrosa** im Startmenü. De
 
 ```mermaid
 flowchart TB
-    subgraph UI["Schlanke Oberfläche (app/, Flutter für macOS und Windows)"]
+    subgraph UI["Schlanke Oberfläche (app/, Flutter für macOS, Windows und Linux)"]
         Screens["Entsperren, Startseite, Dialoge<br/>(neutrale Benennung, keine Kryptographie, kein SQL)"]
         DesktopShell["macOS-Integration (AppDelegate.swift)<br/>Schlüsselbund und Menüleisten-Symbol, nur macOS"]
     end
@@ -183,7 +196,7 @@ Ziel sind die Algorithmen nach **NSA CNSA 2.0**, kombiniert mit hybridem Schlüs
 1. **Tor-Schicht und Onion-Hosting vor 1.0:** Alle Ende-zu-Ende-Inhalte, Handshakes und Geräte-Zertifikate sind post-quanten-geschützt (`ML-KEM-1024` + `ML-DSA-87`). Die Tor-Relays selbst (`arti-client 0.49.0`) nutzen aber weiterhin klassisches `Curve25519` / `Ed25519` (`ntor`). `vanguards` und `hs-pow-full` sind aktiv, das Onion-Service-Hosting von Arti (`experimental-api`) ist jedoch noch vor Version 1.0.
 2. **Vorabversionen, experimentelle Entwürfe, kein Audit:** Subrosa nutzt `openmls 0.10.0-rc.1` und den experimentellen Codepunkt `0x0906`, bis `0.10.0` final und die IANA-Registrierung vorliegen (14-Tage-Regel in [`docs/SECURITY.md`](docs/SECURITY.md)). Es gibt **keine** FIPS-140-3-Validierung und kein externes Sicherheitsaudit; ACVP-/KAT-Testvektoren und `cargo-fuzz` fehlen noch. Drei transitive Sicherheitshinweise sind in [`.cargo/audit.toml`](.cargo/audit.toml) dokumentiert.
 3. **Schlüsselspeicher der Phase 1:** Die lokale Datenbank wird über `Argon2id` und dein Passwort geschützt (unter macOS optional im Schlüsselbund gemerkt). Das schützt **nicht** vor GPU-Angriffen auf schwache Passwörter, aktiver Schadsoftware, Keyloggern oder dem Auslesen des Arbeitsspeichers bei entsperrter App. Hardware-gestützte Schlüssel (`Secure Enclave`, `StrongBox`, `TPM`) sind für Phase 2 geplant.
-4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer wird von der CI gebaut, ist aber ebenfalls nicht signiert. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
+4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer und das Linux-AppImage werden von der CI gebaut, sind aber ebenfalls nicht signiert. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
 5. **Sichtbare Felder der äußeren Hülle:** Wer den Transportschlüssel des Empfängers besitzt (der Empfänger selbst oder jemand mit Zugriff auf dessen Gerät), sieht die Routing-Felder der äußeren Hülle: Konto- und Geräte-ID des Absenders, Chat-ID, Nachrichten-ID und MLS-Epoche. Inhalte, Anzeigenamen und Zeitstempel bleiben in MLS.
 6. **Mobilgeräte und Backups:** Ohne zentrale Push-Server (APNs/FCM) ist ständige Erreichbarkeit im Hintergrund unter iOS und Android durch die Energiesparregeln der Systeme begrenzt. Eine Wiederherstellung aus `*.subrosa-backup` übernimmt den `onion_identity_seed` und ist nur zum **Ersetzen eines Geräts** gedacht. Laufen altes und wiederhergestelltes Gerät gleichzeitig, kollidieren ihre Onion-Adressen; mehrere Geräte pro Konto brauchen eigene Adressen und sind für Phase 2 geplant.
 7. **Dateien:** Inhalt, Name und Typ einer Datei sind Ende-zu-Ende-verschlüsselt, und jeder Frame hat dieselbe Größenklasse wie eine Textnachricht. Wer den Netzverkehr beobachtet, sieht aber, dass über längere Zeit viele Frames fließen, und kann daraus grob auf die Dateigröße schließen. Subrosa öffnet und analysiert empfangene Dateien nicht. Nach „Speichern unter …“ liegt die Datei unverschlüsselt auf dem Datenträger; Dateien von Kontakten können beim Öffnen in anderen Programmen gefährlich sein.
@@ -201,7 +214,8 @@ Subrosa/
 ├── .github/workflows/
 │   ├── ci.yml                              # CI für Rust, Flutter, Audit und Benennungsprüfung
 │   ├── release-macos.yml                   # macOS-Release mit Developer ID (Secrets nötig)
-│   └── build-windows.yml                   # Windows-x64-Installer
+│   ├── build-windows.yml                   # Windows-x64-Installer
+│   └── build-linux.yml                     # Linux-AppImage (x86_64)
 ├── flutter_rust_bridge.yaml                # Konfiguration der FFI-Codegenerierung
 ├── core/subrosa-core/                      # Kryptographie, MLS, Tor-Transport, Warteschlange, SQLCipher
 │   ├── migrations/0001..0010               # SQLCipher-Schema (Zertifikate, Einladungen, Quittungen, MLS-Schlüssel, Dateien, Löschen)
@@ -209,8 +223,9 @@ Subrosa/
 │   │   ├── mls_chaos.rs                    # Deterministische MLS-Chaos-, 200-Seed- und Split-Brain-Tests
 │   │   └── tor_e2e.rs                      # Live-Tests über das Tor-Netz (standardmäßig ausgeklammert)
 │   └── src/                                # api, backup, crypto, engine, error, identity, keystore, mls, queue, storage, transport
-├── app/                                    # Schlanke Flutter-Oberfläche (macOS, Windows; iOS/Android vorbereitet)
+├── app/                                    # Schlanke Flutter-Oberfläche (macOS, Windows, Linux; iOS/Android vorbereitet)
 │   ├── macos/Runner/                       # AppDelegate (Schlüsselbund, Menüleiste, Ausblenden)
+│   ├── linux/                              # GTK-Runner für das AppImage
 │   ├── test/widget_test.dart               # Oberflächen- und Benennungstests
 │   └── lib/                                # main, desktop_shell, rust_loader, bridge/, screens/, widgets/
 ├── scripts/build_macos_adhoc.sh            # Lokaler macOS-Build mit otool-Prüfung, Ad-hoc-Signatur und ZIP

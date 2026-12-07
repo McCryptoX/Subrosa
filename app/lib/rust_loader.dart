@@ -6,7 +6,7 @@ import 'bridge/frb_generated.dart';
 
 bool _initialized = false;
 
-/// Loads the native `subrosa_core` library cleanly on macOS, iOS, Android, and Windows
+/// Loads the native `subrosa_core` library cleanly on macOS, iOS, Android, Windows, and Linux
 /// without hardcoded machine paths.
 Future<void> ensureNativeBackendInitialized() async {
   if (_initialized) {
@@ -47,7 +47,14 @@ ExternalLibrary? _openPlatformLibrary() {
   if (Platform.isWindows) {
     return ExternalLibrary.open('subrosa_core.dll');
   }
-  if (Platform.isAndroid || Platform.isLinux) {
+  if (Platform.isLinux) {
+    final String bundled =
+        '${File(Platform.resolvedExecutable).parent.path}/lib/libsubrosa_core.so';
+    return ExternalLibrary.open(
+      File(bundled).existsSync() ? bundled : 'libsubrosa_core.so',
+    );
+  }
+  if (Platform.isAndroid) {
     return ExternalLibrary.open('libsubrosa_core.so');
   }
   return null;

@@ -74,8 +74,10 @@ jobs:
             app/lib/widgets \
             app/macos/Runner/Info.plist \
             app/macos/Runner/AppDelegate.swift \
-            app/macos/Runner/MainFlutterWindow.swift; then
-            echo "ERROR: Forbidden OpSec term detected in UI or macOS Runner files."
+            app/macos/Runner/MainFlutterWindow.swift \
+            app/linux/CMakeLists.txt \
+            app/linux/runner; then
+            echo "ERROR: Forbidden OpSec term detected in UI or desktop runner files."
             exit 1
           fi
           echo "OPSEC_CLEAN"
