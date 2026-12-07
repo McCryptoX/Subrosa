@@ -65,10 +65,10 @@ shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 unzip Subrosa-macos-arm64.zip
 ```
 
-Öffne `Subrosa.app` und verschiebe die App bei Bedarf in den Ordner „Programme“. Release-Builds sind mit einer Developer ID signiert und von Apple notarisiert. Die Herkunft des Builds lässt sich mit `gh attestation verify Subrosa-macos-arm64.zip --repo McCryptoX/Subrosa` prüfen.
+Öffne `Subrosa.app` und verschiebe die App bei Bedarf in den Ordner „Programme“. Die aktuellen Release-Builds sind nur **ad hoc signiert** und nicht von Apple notarisiert. macOS blockiert deshalb den ersten Start. Du gibst die App unter **Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen** frei. Vergleiche vorher die SHA-256-Prüfsumme mit `SHA256SUMS.txt`.
 
 > [!NOTE]
-> Lokal mit `scripts/build_macos_adhoc.sh` gebaute Pakete sind nur ad hoc signiert und werden beim ersten Start eventuell blockiert. Du gibst sie unter **Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen** frei.
+> Der Workflow `release-macos.yml` kann mit Developer ID signieren, notarisieren und einen Herkunftsnachweis erzeugen. Dafür fehlen im Repository noch das Zertifikat und die Zugangsdaten für Apple.
 
 - **Erster Start:** Wähle einen lokalen Anzeigenamen und ein Master-Passwort. Auf Wunsch merkt sich der **macOS-Schlüsselbund** das Passwort für das automatische Entsperren.
 - **Menüleisten-Modus:** Schließen des Fensters oder `Cmd+Q` blendet Subrosa in die Menüleiste aus; die Verbindungen bleiben bestehen. Über das Menüleisten-Symbol (`Beenden`) wird die App vollständig beendet.
@@ -180,7 +180,7 @@ Ziel sind die Algorithmen nach **NSA CNSA 2.0**, kombiniert mit hybridem Schlüs
 1. **Tor-Schicht und Onion-Hosting vor 1.0:** Alle Ende-zu-Ende-Inhalte, Handshakes und Geräte-Zertifikate sind post-quanten-geschützt (`ML-KEM-1024` + `ML-DSA-87`). Die Tor-Relays selbst (`arti-client 0.49.0`) nutzen aber weiterhin klassisches `Curve25519` / `Ed25519` (`ntor`). `vanguards` und `hs-pow-full` sind aktiv, das Onion-Service-Hosting von Arti (`experimental-api`) ist jedoch noch vor Version 1.0.
 2. **Vorabversionen, experimentelle Entwürfe, kein Audit:** Subrosa nutzt `openmls 0.10.0-rc.1` und den experimentellen Codepunkt `0x0906`, bis `0.10.0` final und die IANA-Registrierung vorliegen (14-Tage-Regel in [`docs/SECURITY.md`](docs/SECURITY.md)). Es gibt **keine** FIPS-140-3-Validierung und kein externes Sicherheitsaudit; ACVP-/KAT-Testvektoren und `cargo-fuzz` fehlen noch. Drei transitive Sicherheitshinweise sind in [`.cargo/audit.toml`](.cargo/audit.toml) dokumentiert.
 3. **Schlüsselspeicher der Phase 1:** Die lokale Datenbank wird über `Argon2id` und dein Passwort geschützt (unter macOS optional im Schlüsselbund gemerkt). Das schützt **nicht** vor GPU-Angriffen auf schwache Passwörter, aktiver Schadsoftware, Keyloggern oder dem Auslesen des Arbeitsspeichers bei entsperrter App. Hardware-gestützte Schlüssel (`Secure Enclave`, `StrongBox`, `TPM`) sind für Phase 2 geplant.
-4. **Vertrauen in Releases:** macOS-Builds sind mit Developer ID signiert, notarisiert und tragen einen GitHub-Herkunftsnachweis. Der Windows-Installer wird von der CI gebaut, ist aber noch nicht signiert und hat keinen Herkunftsnachweis. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
+4. **Vertrauen in Releases:** macOS-Builds sind derzeit nur ad hoc signiert, nicht notarisiert und haben keinen Herkunftsnachweis. Der Windows-Installer wird von der CI gebaut, ist aber ebenfalls nicht signiert. `SHA256SUMS.txt` auf derselben Release-Seite erkennt nur Übertragungsfehler; eine unabhängige `minisign`-Signatur und reproduzierbare Builds sind geplant.
 5. **Sichtbare Felder der äußeren Hülle:** Wer den Transportschlüssel des Empfängers besitzt (der Empfänger selbst oder jemand mit Zugriff auf dessen Gerät), sieht die Routing-Felder der äußeren Hülle: Konto- und Geräte-ID des Absenders, Chat-ID, Nachrichten-ID und MLS-Epoche. Inhalte, Anzeigenamen und Zeitstempel bleiben in MLS.
 6. **Mobilgeräte und Backups:** Ohne zentrale Push-Server (APNs/FCM) ist ständige Erreichbarkeit im Hintergrund unter iOS und Android durch die Energiesparregeln der Systeme begrenzt. Eine Wiederherstellung aus `*.subrosa-backup` übernimmt den `onion_identity_seed` und ist nur zum **Ersetzen eines Geräts** gedacht. Laufen altes und wiederhergestelltes Gerät gleichzeitig, kollidieren ihre Onion-Adressen; mehrere Geräte pro Konto brauchen eigene Adressen und sind für Phase 2 geplant.
 
@@ -196,7 +196,7 @@ Subrosa/
 ├── .cargo/audit.toml                       # Dokumentierte Ausnahmen für cargo-audit
 ├── .github/workflows/
 │   ├── ci.yml                              # CI für Rust, Flutter, Audit und Benennungsprüfung
-│   ├── release-macos.yml                   # Notarisierter macOS-Release aus einem Versions-Tag
+│   ├── release-macos.yml                   # macOS-Release mit Developer ID (Secrets nötig)
 │   └── build-windows.yml                   # Windows-x64-Installer
 ├── flutter_rust_bridge.yaml                # Konfiguration der FFI-Codegenerierung
 ├── core/subrosa-core/                      # Kryptographie, MLS, Tor-Transport, Warteschlange, SQLCipher

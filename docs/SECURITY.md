@@ -191,7 +191,7 @@ ciphertext = AES-256-GCM.Seal(
 
 ## 7. Blueprint: Reproduzierbare Builds & Unabhängige Release-Signierung (Phase 2 / Pre-Beta)
 
-**Stand:** macOS-Releases werden bereits mit Developer ID signiert, notarisiert und mit einer Sigstore-Build-Provenance versehen (Stufe 2b und 3). Der Windows-Installer ist noch nicht signiert und hat keine Attestation. `SHA256SUMS.txt` auf derselben Release-Seite schützt nur vor Übertragungsfehlern, nicht vor einem kompromittierten Release-Account oder Build-Runner. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und `minisign`:
+**Stand:** Der Release-Workflow für Developer-ID-Signatur, Notarisierung und Sigstore-Build-Provenance (Stufe 2b und 3) ist vorbereitet, aber noch nicht aktiv: Im Repository fehlen Zertifikat und Apple-Zugangsdaten. Die veröffentlichten macOS-Builds sind deshalb nur ad hoc signiert. Der Windows-Installer ist nicht signiert. Keiner der beiden Downloads hat eine Attestation. `SHA256SUMS.txt` auf derselben Release-Seite schützt nur vor Übertragungsfehlern, nicht vor einem kompromittierten Release-Account oder Build-Runner. Offen bis `v0.2.0-beta` sind reproduzierbare Builds und `minisign`:
 
 1. **Deterministische Build-Umgebung (Reproducible Builds):**
    - Gepinnte Toolchain-Manifeste (`rust-toolchain.toml` mit exakter Rust-Version + fest gepinnter Flutter-SDK-Commit in CI) und erzwungenes `cargo build --release --locked`.
@@ -208,10 +208,10 @@ ciphertext = AES-256-GCM.Seal(
      ```zsh
      minisign -Vm Subrosa-macos-arm64.zip -P <PINNED_MINISIGN_PUBKEY>
      ```
-   - **CI Build Provenance Attestations (Sigstore OIDC, für macOS umgesetzt):** Der Release-Workflow erzeugt über `actions/attest` (`permissions: id-token: write, attestations: write`) ein im öffentlichen Sigstore-Transparency-Log (`Rekor`) verankertes SLSA-Provenance-Zertifikat, prüfbar per:
+   - **CI Build Provenance Attestations (Sigstore OIDC, für macOS vorbereitet):** Der Release-Workflow erzeugt über `actions/attest` (`permissions: id-token: write, attestations: write`) ein im öffentlichen Sigstore-Transparency-Log (`Rekor`) verankertes SLSA-Provenance-Zertifikat, prüfbar per:
      ```zsh
      gh attestation verify Subrosa-macos-arm64.zip --repo McCryptoX/Subrosa
      ```
 
-3. **Apple Developer ID & Notarisierung (umgesetzt):**
+3. **Apple Developer ID & Notarisierung (Workflow vorbereitet, Secrets fehlen):**
    - Signierung von `libsubrosa_core.dylib`, `subrosa-pt` und `Subrosa.app` mit `Developer ID Application` (`--options runtime`) + `xcrun notarytool submit` + `xcrun stapler staple Subrosa.app`, damit macOS Gatekeeper das Bundle ohne manuelles Entfernen des Quarantäne-Flags verifiziert.
