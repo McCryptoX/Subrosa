@@ -1058,6 +1058,7 @@ fn spawn_network_loops(
                                 crate::engine::InboundAction::ReconnectApplied { .. }
                                     | crate::engine::InboundAction::TransportKeyRotated { .. }
                                     | crate::engine::InboundAction::FileTransferUpdated
+                                    | crate::engine::InboundAction::RelayUpdated
                             );
                             let accepted =
                                 !matches!(action, crate::engine::InboundAction::ForkDetected(_));
@@ -2151,6 +2152,57 @@ pub async fn clear_chat_for_everyone(conversation_id: String) -> std::result::Re
     Ok(())
 }
 
+/// Verifizierter Direktkontakt für die Auswahl im Kreis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayContactDto {
+    /// Lokale Kontokennung.
+    pub account_id: String,
+    /// Anzeigename.
+    pub name: String,
+    /// Als eigener Halter ausgewählt.
+    pub holder: bool,
+    /// Von der Teilnahme ausgenommen.
+    pub excluded: bool,
+}
+
+/// Einstellungen des aktuell entsperrten Profils.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaySettingsDto {
+    /// Teilnahme am Kreis.
+    pub enabled: bool,
+    /// Gesamtkontingent in MiB.
+    pub cache_mib: u32,
+    /// Breite der täglichen Ablage-Kennung.
+    pub bucket_bits: u8,
+    /// Verifizierte Direktkontakte.
+    pub contacts: Vec<RelayContactDto>,
+}
+
+/// Liest die Einstellungen zur Kreis-Zustellung.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+pub async fn get_relay_settings() -> std::result::Result<RelaySettingsDto, String> {
+    let guard = session().profile.lock().await;
+    guard.as_ref().ok_or("Profil ist gesperrt.")?.engine.relay_settings().map_err(sanitize_user_error)
+}
+
+/// Speichert die profilbezogene Teilnahme und Halter-Auswahl.
+///
+/// # Errors
+/// Meldet ungültige Einstellungen oder ein gesperrtes Profil.
+pub async fn save_relay_settings(
+    enabled: bool, cache_mib: u32, bucket_bits: u8, holders: Vec<String>, excluded: Vec<String>,
+) -> std::result::Result<(), String> {
+    let guard = session().profile.lock().await;
+    guard.as_ref().ok_or("Profil ist gesperrt.")?.engine
+        .save_relay_settings(enabled, cache_mib, bucket_bits, &holders, &excluded)
+        .map_err(sanitize_user_error)?;
+    drop(guard);
+    trigger_background_flush();
+    Ok(())
+}
+
 /// Lists all messages inside a conversation in chronological order.
 ///
 /// # Errors
@@ -2414,6 +2466,14 @@ async fn flush_unlocked(
                     .maintain_outer_transport_keys(unlocked.keystore.as_ref(), now)
             {
                 warn!(error = %err, "outer transport key maintenance failed");
+            }
+            if pass == 0 {
+                if unlocked.engine.process_relay_inbox(now).is_err() {
+                    warn!("relay inbox processing failed");
+                }
+                if unlocked.engine.maintain_relay_announcements().is_err() {
+                    warn!("relay maintenance failed");
+                }
             }
             unlocked
                 .engine

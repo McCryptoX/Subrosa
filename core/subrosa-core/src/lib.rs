@@ -14,6 +14,7 @@ pub mod keystore;
 pub mod mls;
 pub mod profile_slots;
 pub mod queue;
+pub mod relay_capsule;
 pub mod storage;
 pub mod transport;
 

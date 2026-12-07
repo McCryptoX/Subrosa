@@ -67,6 +67,7 @@ x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize", "ge
 ed25519-dalek = { version = "3.0.0", features = ["zeroize", "rand_core"] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 hkdf = "0.13.0"
+hmac = "0.13.0"
 sha2 = { version = "0.11.3", features = ["zeroize"] }
 argon2 = { version = "0.6.0", features = ["zeroize"] }
 zeroize = { version = "1.9.2", features = ["derive"] }

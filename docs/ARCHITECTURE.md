@@ -89,7 +89,7 @@ Subrosa/
 
 ---
 
-## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0011`)
+## 3. Umgesetzte Schema- & Protokollerweiterungen (`Migration 0002–0012`)
 
 1. **`0002_identity_cert_and_backup.sql` (Two-Tier-Keys, Einmal-Einladungen & Fork-Sicherheit):**
    - Trennung von `RootIdentityKey` (`Ed25519 + ML-DSA-87`, separat gekapselter `wrapped_root_seed`, `root_cert_sequence`) und installationsspezifischen `DeviceCert` v3-Schlüsseln (inkl. Hash des stabilen MLS-Signaturschlüssels).
@@ -114,6 +114,10 @@ Subrosa/
    - Grabsteine für Löschanweisungen, die vor ihrer Nachricht eintreffen. Logik in `engine/deletion.rs`.
 9. **`0011_lock_on_system_lock.sql` (Sperren bei Bildschirmsperre):**
    - Flag `lock_on_system_lock` auf `local_account`, standardmäßig aus, weil ein gesperrtes Profil nichts empfängt. Die Notfall-Sperre selbst (⌃⌥⌘L, Menüleiste) braucht kein Schema: `AppDelegate.swift` registriert das globale Kürzel per Carbon-`RegisterEventHotKey`, blendet das Fenster aus und löscht die Schlüsselbund-Einträge nativ, bevor Flutter das Profil sperrt.
+
+10. **`0012_relay.sql` (Kreis-Zustellung):**
+    - Hält Einstellungen, Empfangsschlüssel, Halterdaten, Cursors und Zustellnachweise im entsperrten Profil. `engine/relay/` verwaltet Opt-in, MLS-Ankündigungen, Quoten und Wiederaufnahme. `relay_capsule.rs` kapselt die unveränderten Envelopes in einem getrennten KEM-Kontext.
+    - Der direkte und der verzögerte Empfang verwenden denselben MLS-Pfad. Ein Verarbeitungsjournal schützt vor Wiederholungen, auch für Kontrollframes, und eine Zeitmarke schützt geleerte Direktchats vor verspäteten Texten.
 
 
 Ohne Migration, aber mit neuem Dateilayout: `profile_slots.rs` verwaltet zwei Profilplätze (`profiles/slot-0.db`, `profiles/slot-1.db`) neben `keystore.salt`. `SubrosaEngine::open_any_slot` leitet die Schlüssel einmal ab und probiert beide Plätze; `create_second_profile` ersetzt den anderen Platz. Details in `docs/SECURITY.md`.

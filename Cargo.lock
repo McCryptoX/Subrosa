@@ -5073,6 +5073,7 @@ dependencies = [
  "futures",
  "hex",
  "hkdf",
+ "hmac 0.13.0",
  "liblzma-sys",
  "ml-dsa",
  "ml-kem",

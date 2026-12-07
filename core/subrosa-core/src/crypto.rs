@@ -131,6 +131,8 @@ pub const ENVELOPE_OVERHEAD_LEN: usize = ENVELOPE_HEADER_LEN + AEAD_TAG_LEN;
 const MLKEM_SEED_INFO: &[u8] = b"subrosa-mlkem1024-seed-cnsa2-v2";
 const X25519_SEED_INFO: &[u8] = b"subrosa-x25519-transport-cnsa2-v2";
 const ED25519_SEED_INFO: &[u8] = b"subrosa-ed25519-device-cnsa2-v2";
+const RELAY_ENVELOPE_VERSION: u8 = 0x81;
+const RELAY_ENVELOPE_SALT: &[u8] = b"subrosa-relay-envelope-v1";
 const ENVELOPE_SALT: &[u8] = b"subrosa-cnsa2-envelope-v2";
 
 /// Pads arbitrary `payload` into a smallest non-zero multiple of [`FRAME_BLOCK_SIZE`] (4 KB).
@@ -412,7 +414,8 @@ fn derive_envelope_aead_key(
     ikm.extend_from_slice(ss_mlkem);
     ikm.extend_from_slice(ss_x25519);
 
-    let hkdf = Hkdf::<Sha512>::new(Some(ENVELOPE_SALT), &ikm);
+    let salt = if version == RELAY_ENVELOPE_VERSION { RELAY_ENVELOPE_SALT } else { ENVELOPE_SALT };
+    let hkdf = Hkdf::<Sha512>::new(Some(salt), &ikm);
     ikm.zeroize();
 
     let mut info = Vec::with_capacity(
@@ -441,6 +444,14 @@ fn derive_envelope_aead_key(
 /// # Errors
 /// Returns [`SubrosaError::Crypto`] or [`SubrosaError::Padding`] if encapsulation or sizing fails.
 pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    seal_in_domain(recipient, plaintext, ENVELOPE_VERSION)
+}
+
+pub(crate) fn seal_relay_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    seal_in_domain(recipient, plaintext, RELAY_ENVELOPE_VERSION)
+}
+
+fn seal_in_domain(recipient: &PqTransportPublicKey, plaintext: &[u8], version: u8) -> Result<Vec<u8>> {
     if recipient.mlkem1024_ek.len() != MLKEM1024_EK_LEN {
         return Err(SubrosaError::Crypto("invalid ml-kem-1024 public key length"));
     }
@@ -482,7 +493,7 @@ pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> R
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let mut header = Vec::with_capacity(ENVELOPE_HEADER_LEN);
-    header.push(ENVELOPE_VERSION);
+    header.push(version);
     header.extend_from_slice(ct_mlkem.as_slice());
     header.extend_from_slice(&ephemeral_public);
     header.extend_from_slice(&nonce_bytes);
@@ -494,7 +505,7 @@ pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> R
         &recipient.x25519_pk,
         ct_mlkem.as_slice(),
         &ephemeral_public,
-        ENVELOPE_VERSION,
+        version,
     )?;
     ss_mlkem.zeroize();
     drop(ss_x25519);
@@ -528,6 +539,14 @@ pub fn seal_pq_envelope(recipient: &PqTransportPublicKey, plaintext: &[u8]) -> R
 /// Returns [`SubrosaError::Padding`] or [`SubrosaError::Crypto`] if frame alignment,
 /// version, key encapsulation, or AEAD verification fails.
 pub fn open_pq_envelope(recipient: &PqTransportKeypair, frame: &[u8]) -> Result<Vec<u8>> {
+    open_in_domain(recipient, frame, ENVELOPE_VERSION)
+}
+
+pub(crate) fn open_relay_envelope(recipient: &PqTransportKeypair, frame: &[u8]) -> Result<Vec<u8>> {
+    open_in_domain(recipient, frame, RELAY_ENVELOPE_VERSION)
+}
+
+fn open_in_domain(recipient: &PqTransportKeypair, frame: &[u8], expected_version: u8) -> Result<Vec<u8>> {
     if frame.is_empty() || !frame.len().is_multiple_of(FRAME_BLOCK_SIZE) {
         return Err(SubrosaError::Padding(
             "wire frame is not aligned to 4096-byte blocks",
@@ -538,7 +557,7 @@ pub fn open_pq_envelope(recipient: &PqTransportKeypair, frame: &[u8]) -> Result<
     }
     let (header, ciphertext) = frame.split_at(ENVELOPE_HEADER_LEN);
     let version = header[0];
-    if version != ENVELOPE_VERSION {
+    if version != expected_version {
         return Err(SubrosaError::Crypto("unsupported envelope version"));
     }
 

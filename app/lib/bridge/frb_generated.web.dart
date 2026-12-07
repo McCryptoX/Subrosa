@@ -96,6 +96,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<RelayContactDto> dco_decode_list_relay_contact_dto(dynamic raw);
+
+  @protected
   MessageDto dco_decode_message_dto(dynamic raw);
 
   @protected
@@ -115,6 +118,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProfileStatusDto dco_decode_profile_status_dto(dynamic raw);
+
+  @protected
+  RelayContactDto dco_decode_relay_contact_dto(dynamic raw);
+
+  @protected
+  RelaySettingsDto dco_decode_relay_settings_dto(dynamic raw);
 
   @protected
   SyncStatsDto dco_decode_sync_stats_dto(dynamic raw);
@@ -227,6 +236,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<RelayContactDto> sse_decode_list_relay_contact_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MessageDto sse_decode_message_dto(SseDeserializer deserializer);
 
   @protected
@@ -248,6 +262,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProfileStatusDto sse_decode_profile_status_dto(SseDeserializer deserializer);
+
+  @protected
+  RelayContactDto sse_decode_relay_contact_dto(SseDeserializer deserializer);
+
+  @protected
+  RelaySettingsDto sse_decode_relay_settings_dto(SseDeserializer deserializer);
 
   @protected
   SyncStatsDto sse_decode_sync_stats_dto(SseDeserializer deserializer);
@@ -397,6 +417,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_relay_contact_dto(
+    List<RelayContactDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_message_dto(MessageDto self, SseSerializer serializer);
 
   @protected
@@ -423,6 +449,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_profile_status_dto(
     ProfileStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_relay_contact_dto(
+    RelayContactDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_relay_settings_dto(
+    RelaySettingsDto self,
     SseSerializer serializer,
   );
 

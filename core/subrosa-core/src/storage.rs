@@ -581,6 +581,11 @@ fn run_subrosa_migrations(conn: &Connection) -> Result<()> {
         apply_sql_migration(&tx, 11, include_str!("../migrations/0011_lock_on_system_lock.sql"), false)?;
         tx.commit()?;
     }
+    if !is_migration_applied(conn, 12)? {
+        let tx = conn.unchecked_transaction()?;
+        apply_sql_migration(&tx, 12, include_str!("../migrations/0012_relay.sql"), false)?;
+        tx.commit()?;
+    }
     conn.execute(
         "DELETE FROM message_tombstones WHERE created_at < ?1",
         [current_unix_ts() - crate::engine::TOMBSTONE_TTL_SECS],
@@ -2138,6 +2143,9 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT related_message_id,
                  CASE
+                     WHEN MAX(EXISTS(SELECT 1 FROM relay_replica r JOIN relay_sent s USING(queue_id)
+                                     WHERE r.queue_id=outbound_queue.queue_id AND r.complete=1
+                                       AND s.expires_at>?2))=1 THEN 'relay_stored'
                      WHEN MAX(state = 'pending' AND last_error_code = 'transport_unreachable') = 1
                          THEN 'waiting_for_peer'
                      WHEN MAX(state IN ('pending', 'in_flight')) = 1 THEN 'stored_locally'
@@ -2147,10 +2155,14 @@ impl Storage {
                  END
              FROM outbound_queue
              WHERE conversation_id = ?1 AND related_message_id IS NOT NULL AND state <> 'acked'
-             GROUP BY related_message_id;",
+             GROUP BY related_message_id
+             UNION ALL
+             SELECT m.message_id, 'relay_delivered'
+             FROM messages m JOIN relay_message_receipts r USING(message_id)
+             WHERE m.conversation_id=?1 AND m.delivery_status='delivered';",
         ).map_err(|err| SubrosaError::Storage(err.to_string()))?;
         let rows = stmt
-            .query_map(params![conversation_id], |row| {
+            .query_map(params![conversation_id,current_unix_ts()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .map_err(|err| SubrosaError::Storage(err.to_string()))?;

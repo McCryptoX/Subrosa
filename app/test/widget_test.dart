@@ -9,6 +9,7 @@ import 'package:subrosa_app/screens/unlock_screen.dart';
 import 'package:subrosa_app/widgets/connection_monitor_dialog.dart';
 import 'package:subrosa_app/widgets/dialogs.dart';
 import 'package:subrosa_app/widgets/network_help.dart';
+import 'package:subrosa_app/widgets/relay_settings_dialog.dart';
 
 void _assertNoForbiddenOpsecTerms(WidgetTester tester) {
   final Iterable<Text> allTexts = tester.widgetList<Text>(find.byType(Text));
@@ -81,7 +82,64 @@ class _InvitationTestApi implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _RelaySettingsTestApi implements RustLibApi {
+  bool enabled = false;
+  List<String> holders = [];
+
+  @override
+  Future<api.RelaySettingsDto> crateApiGetRelaySettings() async =>
+      const api.RelaySettingsDto(
+        enabled: false,
+        cacheMib: 50,
+        bucketBits: 6,
+        contacts: [
+          api.RelayContactDto(
+            accountId: 'halter',
+            name: 'Kontakt A',
+            holder: false,
+            excluded: false,
+          ),
+        ],
+      );
+
+  @override
+  Future<void> crateApiSaveRelaySettings({
+    required bool enabled,
+    required int cacheMib,
+    required int bucketBits,
+    required List<String> holders,
+    required List<String> excluded,
+  }) async {
+    this.enabled = enabled;
+    this.holders = holders;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
+  testWidgets('Kreis ist standardmäßig aus und speichert gewählten Halter', (tester) async {
+    final mock = _RelaySettingsTestApi();
+    RustLib.initMock(api: mock);
+    addTearDown(RustLib.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: Builder(builder: (context) => TextButton(
+        onPressed: () => showRelaySettingsDialog(context),
+        child: const Text('Kreis öffnen'),
+      ))),
+    ));
+    await tester.tap(find.text('Kreis öffnen'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value, isFalse);
+    await tester.tap(find.text('Am Kreis teilnehmen'));
+    await tester.tap(find.text('Halter'));
+    await tester.tap(find.text('Speichern'));
+    await tester.pumpAndSettle();
+    expect(mock.enabled, isTrue);
+    expect(mock.holders, ['halter']);
+  });
+
   testWidgets(
     'UnlockScreen renders neutral German setup & backup restore UI cleanly',
     (WidgetTester tester) async {

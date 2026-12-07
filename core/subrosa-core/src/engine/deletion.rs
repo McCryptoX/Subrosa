@@ -23,6 +23,8 @@ const MAX_IDS: usize = 200;
 struct DeletePayload {
     message_ids: Vec<String>,
     clear_chat: bool,
+    #[serde(default)]
+    clear_through: Option<i64>,
 }
 
 impl SubrosaEngine {
@@ -34,31 +36,50 @@ impl SubrosaEngine {
         Ok(conv.ui_kind == "direct")
     }
 
-    /// Entfernt Nachrichten lokal, verwirft ihre noch nicht verschickten Kopien und,
-    /// bei `clear`, den ganzen Verlauf samt Dateien.
-    fn erase_messages(&self, chat: &str, ids: &[String], clear: bool) -> Result<usize> {
+    /// Entfernt Nachrichten und verwirft weitere Kopien aus der Warteschlange.
+    fn erase_messages(&self, chat: &str, ids: &[String]) -> Result<usize> {
         let db = self.storage.connection();
         let mut removed = 0;
-        if clear {
+        for id in ids {
             db.execute(
-                "DELETE FROM outbound_queue WHERE state = 'pending' AND related_message_id IN
-                 (SELECT message_id FROM messages WHERE conversation_id = ?1)",
-                [chat],
+                "DELETE FROM outbound_queue WHERE related_message_id IN
+                 (SELECT message_id FROM messages WHERE message_id=?1 AND conversation_id=?2)",
+                params![id, chat],
             )?;
-            removed += db.execute("DELETE FROM messages WHERE conversation_id = ?1", [chat])?;
-            db.execute("DELETE FROM file_transfers WHERE chat = ?1", [chat])?;
-        } else {
-            for id in ids {
-                db.execute(
-                    "DELETE FROM outbound_queue WHERE state = 'pending' AND related_message_id = ?1",
-                    [id],
-                )?;
-                removed += db.execute(
-                    "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
-                    params![chat, id],
-                )?;
-            }
+            removed += db.execute(
+                "DELETE FROM messages WHERE conversation_id=? AND message_id=?",
+                params![chat, id],
+            )?;
         }
+        Ok(removed)
+    }
+
+    pub(super) fn cleared_through(&self, chat: &str) -> Result<Option<i64>> {
+        Ok(self.storage.connection().query_row(
+            "SELECT cleared_through FROM conversations WHERE conversation_id=?",
+            [chat], |row| row.get(0),
+        )?)
+    }
+
+    fn clear_through(&self, chat: &str, cutoff: i64) -> Result<usize> {
+        let db = self.storage.connection();
+        db.execute(
+            "UPDATE conversations SET cleared_through=MAX(COALESCE(cleared_through,0),?2)
+             WHERE conversation_id=?1", params![chat,cutoff],
+        )?;
+        db.execute(
+            "DELETE FROM outbound_queue WHERE related_message_id IN
+             (SELECT message_id FROM messages WHERE conversation_id=?1 AND created_at<=?2)",
+             params![chat,cutoff],
+        )?;
+        let removed = db.execute(
+            "DELETE FROM messages WHERE conversation_id=?1 AND created_at<=?2",
+            params![chat,cutoff],
+        )?;
+        db.execute(
+            "DELETE FROM file_transfers WHERE chat=?1 AND created_at<=?2",
+            params![chat,cutoff],
+        )?;
         Ok(removed)
     }
 
@@ -125,12 +146,26 @@ impl SubrosaEngine {
         }
         let removed = {
             let tx = self.storage.connection().unchecked_transaction()?;
-            let removed = self.erase_messages(chat, ids, clear)?;
+            let cutoff = if clear {
+                let now = current_unix_ts();
+                let newest: Option<i64> = tx.query_row(
+                    "SELECT max(created_at) FROM messages WHERE conversation_id=?",
+                    [chat], |row| row.get(0),
+                )?;
+                Some(now.max(newest.unwrap_or(now).min(now + 300)))
+            } else {
+                None
+            };
+            let removed = match cutoff {
+                Some(cutoff) => self.clear_through(chat, cutoff)?,
+                None => self.erase_messages(chat, ids)?,
+            };
             self.send_delete(
                 chat,
                 &DeletePayload {
                     message_ids: if clear { Vec::new() } else { ids.to_vec() },
                     clear_chat: clear,
+                    clear_through: cutoff,
                 },
             )?;
             tx.commit()?;
@@ -194,11 +229,13 @@ impl SubrosaEngine {
         provider: &SubrosaMlsProvider<'_>,
         chat: &str,
         ciphertext: &[u8],
+        digest: &[u8],
     ) -> Result<InboundAction> {
         let conv = self
             .storage
             .get_conversation(chat)?
             .ok_or_else(|| SubrosaError::Storage("unknown conversation".into()))?;
+        let tx = self.storage.connection().unchecked_transaction()?;
         let mut group = MlsService::load_group(provider, &conv.mls_group_id)?;
         let ProcessedMlsEvent::ApplicationMessage {
             plaintext,
@@ -224,10 +261,14 @@ impl SubrosaEngine {
         }
         let direct = conv.ui_kind == "direct";
         {
-            let tx = self.storage.connection().unchecked_transaction()?;
             if payload.clear_chat {
                 if direct {
-                    self.erase_messages(chat, &[], true)?;
+                    let now = current_unix_ts();
+                    let cutoff = payload.clear_through.unwrap_or(now);
+                    if cutoff <= 0 || cutoff > now + 300 {
+                        return Err(SubrosaError::Serialization("invalid clear timestamp"));
+                    }
+                    self.clear_through(chat, cutoff)?;
                 }
             } else {
                 let now = current_unix_ts();
@@ -236,7 +277,7 @@ impl SubrosaEngine {
                         Some(m) if m.conversation_id == chat
                             && (direct || m.sender_device_id == requester) =>
                         {
-                            self.erase_messages(chat, std::slice::from_ref(id), false)?;
+                            self.erase_messages(chat, std::slice::from_ref(id))?;
                         }
                         Some(_) => {}
                         None => {
@@ -248,8 +289,9 @@ impl SubrosaEngine {
                     }
                 }
             }
-            tx.commit()?;
         }
+        self.relay_record(digest, current_unix_ts())?;
+        tx.commit()?;
         self.checkpoint_after_delete();
         Ok(InboundAction::MessagesDeleted(chat.to_owned()))
     }
@@ -272,8 +314,6 @@ impl SubrosaEngine {
         else {
             return Ok(false);
         };
-        let allowed = self.is_direct_chat(chat)? || requester == sender_device_id;
-        db.execute("DELETE FROM message_tombstones WHERE message_id = ?1", [message_id])?;
-        Ok(allowed)
+        Ok(self.is_direct_chat(chat)? || requester == sender_device_id)
     }
 }

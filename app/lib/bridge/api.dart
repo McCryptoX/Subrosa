@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `create_second_profile_with_params`, `effective_network_config`, `endpoint_status`, `fallback_watchdog`, `fill_other_slots`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `open_or_create_slot`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `scrub_onion_state`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Initializes `flutter_rust_bridge` runtime utilities once at process startup.
 void initBridgeRuntime() => RustLib.instance.api.crateApiInitBridgeRuntime();
@@ -391,6 +391,31 @@ Future<void> clearChatForEveryone({required String conversationId}) => RustLib
     .instance
     .api
     .crateApiClearChatForEveryone(conversationId: conversationId);
+
+/// Liest die Einstellungen zur Kreis-Zustellung.
+///
+/// # Errors
+/// Das Profil muss entsperrt sein.
+Future<RelaySettingsDto> getRelaySettings() =>
+    RustLib.instance.api.crateApiGetRelaySettings();
+
+/// Speichert die profilbezogene Teilnahme und Halter-Auswahl.
+///
+/// # Errors
+/// Meldet ungültige Einstellungen oder ein gesperrtes Profil.
+Future<void> saveRelaySettings({
+  required bool enabled,
+  required int cacheMib,
+  required int bucketBits,
+  required List<String> holders,
+  required List<String> excluded,
+}) => RustLib.instance.api.crateApiSaveRelaySettings(
+  enabled: enabled,
+  cacheMib: cacheMib,
+  bucketBits: bucketBits,
+  holders: holders,
+  excluded: excluded,
+);
 
 /// Lists all messages inside a conversation in chronological order.
 ///
@@ -1164,6 +1189,81 @@ class ProfileStatusDto {
           readReceiptsEnabled == other.readReceiptsEnabled &&
           lockOnSystemLock == other.lockOnSystemLock &&
           unreadMessages == other.unreadMessages;
+}
+
+/// Verifizierter Direktkontakt für die Auswahl im Kreis.
+class RelayContactDto {
+  /// Lokale Kontokennung.
+  final String accountId;
+
+  /// Anzeigename.
+  final String name;
+
+  /// Als eigener Halter ausgewählt.
+  final bool holder;
+
+  /// Von der Teilnahme ausgenommen.
+  final bool excluded;
+
+  const RelayContactDto({
+    required this.accountId,
+    required this.name,
+    required this.holder,
+    required this.excluded,
+  });
+
+  @override
+  int get hashCode =>
+      accountId.hashCode ^ name.hashCode ^ holder.hashCode ^ excluded.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RelayContactDto &&
+          runtimeType == other.runtimeType &&
+          accountId == other.accountId &&
+          name == other.name &&
+          holder == other.holder &&
+          excluded == other.excluded;
+}
+
+/// Einstellungen des aktuell entsperrten Profils.
+class RelaySettingsDto {
+  /// Teilnahme am Kreis.
+  final bool enabled;
+
+  /// Gesamtkontingent in MiB.
+  final int cacheMib;
+
+  /// Breite der täglichen Ablage-Kennung.
+  final int bucketBits;
+
+  /// Verifizierte Direktkontakte.
+  final List<RelayContactDto> contacts;
+
+  const RelaySettingsDto({
+    required this.enabled,
+    required this.cacheMib,
+    required this.bucketBits,
+    required this.contacts,
+  });
+
+  @override
+  int get hashCode =>
+      enabled.hashCode ^
+      cacheMib.hashCode ^
+      bucketBits.hashCode ^
+      contacts.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RelaySettingsDto &&
+          runtimeType == other.runtimeType &&
+          enabled == other.enabled &&
+          cacheMib == other.cacheMib &&
+          bucketBits == other.bucketBits &&
+          contacts == other.contacts;
 }
 
 /// Summary of an explicit outbound queue sync pass.

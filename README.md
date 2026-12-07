@@ -125,6 +125,7 @@ Das AppImage enthält die Flutter-Laufzeit, die native Bibliothek und den Brück
 | :--- | :--- |
 | **Identität ohne Metadaten** | Schlüssel entstehen offline. Ein eigener, rotierbarer Einladungs-Dienst verteilt **Einmal-Einladungen mit 189 Zeichen** (`subrosa://inv2/...`), passend für einen einzelnen QR-Code. Ungültige Anfragen werden kommentarlos verworfen. Eine 30-stellige Sicherheitsnummer (mit 4 Emojis als schnelle Vorschau) dient zur Verifikation. |
 | **Serverlose Einzel- und Gruppenchats** | MLS nach RFC 9420 im Vollvermaschungs-Modus für Chats zu zweit und Gruppen ab drei Personen. Jedes Gruppenmitglied wird gegen sein root-signiertes Geräte-Zertifikat geprüft, abweichende Verschlüsselungsstände werden erkannt und angezeigt, und bei Mitgliederwechseln warten ungesendete Nachrichten auf deine Bestätigung. |
+| **Offline-Zustellung im Kreis** | Optional bewahren bis zu fünf selbst gewählte verifizierte Kontakte verschlüsselte Text- und Steuerpakete bis zu 14 Tage auf. Halter speichern und liefern nur bei entsperrtem Profil. Beide Geräte und der Halter brauchen eine Version mit Kreis-Zustellung. |
 | **Zustell- und Lesebestätigungen** | Häkchen (`✓`, `✓✓`, blaues `✓✓`), Dialog **Nachrichtenstatus** mit Zeitpunkten (*Gesehen*, *Zugestellt*, *Gesendet*) und ein gegenseitiger Schalter für Lesebestätigungen. |
 | **Sauberes Löschen** | Nachrichten, Warteschlangen-Einträge, Kontakte und MLS-Gruppenzustand werden atomar aus SQLCipher entfernt; spätere Nachrichten gelöschter Kontakte werden abgewiesen. |
 | **Löschen für alle** | Nachrichten lassen sich für alle Teilnehmer löschen, spurlos und ohne Hinweis. Noch nicht verschickte Nachrichten verlassen das Gerät dann nie. Im Chat zu zweit darf jede Seite jede Nachricht löschen und den ganzen Verlauf samt Dateien für beide leeren, in Gruppen nur eigene Nachrichten. Das klappt nur, wenn die App des Empfängers mitspielt; Screenshots oder veränderte Apps kann niemand zurückholen. |
@@ -145,6 +146,10 @@ Das AppImage enthält die Flutter-Laufzeit, die native Bibliothek und den Brück
 - **Backups ohne Wiederverwendung von Ratchet-Schlüsseln:** `*.subrosa-backup`-Dateien sind mit Argon2id (`128 MiB`, `t=4`, `p=4`), HKDF-SHA512 und AES-256-GCM verschlüsselt. Aktive MLS-Schlüssel und ausgehende Warteschlangen werden **nie** exportiert. Nach der Wiederherstellung erzeugt Subrosa neue Geräte- und MLS-Schlüssel sowie eine höhere Zertifikatsnummer und meldet sich per signiertem `WireEnvelope::Reconnect` bei den Kontakten. In jedem Chat nimmt genau ein verbleibendes Mitglied (das mit der kleinsten Geräte-ID) das neue Gerät auf und verteilt den Commit an alle anderen, damit sich Gruppen nicht aufspalten.
 
 </details>
+
+### Kreis-Zustellung einrichten
+
+Öffne **Profil & Datenschutz → Kreis-Zustellung**. Aktiviere **Am Kreis teilnehmen** und wähle bis zu fünf verifizierte Halter. Die teilnehmenden Sender erfahren, welche Halter du ausgewählt hast. Einzelne Kontakte können ausgenommen werden. „Im Kreis hinterlegt“ bestätigt die Ablage. „Über Kreis zugestellt“ erscheint nach der Bestätigung durch das Zielgerät. Eine erste Schlüsselankündigung braucht direkte Erreichbarkeit. Danach können bekannte Kontakte sie über gemeinsame Halter erneuern. [Entwurf und Grenzen](docs/OFFLINE_DELIVERY.md)
 
 ---
 

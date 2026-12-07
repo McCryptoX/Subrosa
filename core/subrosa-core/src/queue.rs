@@ -250,6 +250,12 @@ pub fn finalize_outbound_batch(
         .map_err(|err| crate::error::SubrosaError::Storage(err.to_string()))?;
     let mut stats = QueueBatchStats::default();
     for (item, outcome) in outcomes {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbound_queue WHERE queue_id=?)", [&item.queue_id], |r| r.get(0),
+        )?;
+        if !exists {
+            continue;
+        }
         stats.attempted += 1;
         match outcome {
             OutboundAttemptResult::Acked => {

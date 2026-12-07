@@ -3,6 +3,7 @@
 //! + silent re-sync, MLS (`X-Wing`), PQ-hybrid envelopes, offline queue, and Arti transport.
 
 mod deletion;
+mod relay;
 pub use deletion::TOMBSTONE_TTL_SECS;
 pub(crate) mod file_transfer;
 
@@ -219,11 +220,37 @@ pub enum WireEnvelope {
         #[serde(with = "serde_bytes")]
         ciphertext: Vec<u8>,
     },
+    /// MLS-authentifizierte Steuerdaten für die Kreis-Zustellung.
+    RelayControlV1 {
+        /// Gemeinsamer Direktchat.
+        conversation_id: String,
+        /// MLS-Nutzlast.
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
+    /// Einlieferung oder Bestätigung der Ablage beim Halter.
+    RelayDepositV1 {
+        /// Gemeinsamer Direktchat.
+        conversation_id: String,
+        /// MLS-Nutzlast.
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
+    /// Abrufanfrage oder Antwortseite eines Halters.
+    RelayFetchV1 {
+        /// Gemeinsamer Direktchat.
+        conversation_id: String,
+        /// MLS-Nutzlast.
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// Result of processing an inbound wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAction {
+    /// Steuerdaten für die Kreis-Zustellung wurden verarbeitet.
+    RelayUpdated,
     /// Nachrichten oder der Verlauf eines Chats wurden auf Wunsch eines Teilnehmers gelöscht.
     MessagesDeleted(String),
     FileTransferUpdated,
@@ -2744,12 +2771,13 @@ impl SubrosaEngine {
             .unwrap_or(0)
             + 1;
 
+        let created_at = now.max(self.cleared_through(conversation_id)?.unwrap_or(0).saturating_add(1));
         let inner_payload = MlsApplicationPayload {
             v: 2,
             body_text: body_text.to_owned(),
             sender_display_name: Some(self.local_account.display_name.clone()),
             lamport_clock,
-            created_at: now,
+            created_at,
         };
         let mut inner_bytes = serde_json::to_vec(&inner_payload)
             .map_err(|_| SubrosaError::Serialization("mls inner payload encode"))?;
@@ -2772,7 +2800,7 @@ impl SubrosaEngine {
                 lamport_clock,
                 body_text: body_text.to_owned(),
                 delivery_status: "queued".into(),
-                created_at: now,
+                created_at,
                 received_at: now,
                 delivered_at: None,
                 read_at: None,
@@ -2844,24 +2872,36 @@ impl SubrosaEngine {
     ///
     /// # Errors
     /// Returns [`SubrosaError`] on envelope tampering, invalid MLS state, or SQL failure.
-    #[allow(clippy::too_many_lines)]
     pub fn process_incoming_wire_frame(&self, frame: &[u8]) -> Result<InboundAction> {
-        let mut plaintext_wire = self.open_outer_envelope(frame)?;
-        let envelope = decode_wire(&plaintext_wire);
-        let digest = matches!(&envelope, Ok(WireEnvelope::ApplicationText { .. } | WireEnvelope::FileV1 { .. }))
-            .then(|| Sha512_256::digest(&plaintext_wire));
-        plaintext_wire.zeroize();
-        let envelope: WireEnvelope = envelope?;
+        let wire = zeroize::Zeroizing::new(self.open_outer_envelope(frame)?);
+        self.process_wire_payload(&wire, frame.len(), false)
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn process_wire_payload(&self, wire: &[u8], frame_len: usize, cached: bool) -> Result<InboundAction> {
+        let envelope: WireEnvelope = decode_wire(wire)?;
+        let digest = Sha512_256::digest(wire);
         let provider = SubrosaMlsProvider::new(self.storage.connection())?;
         let now = current_unix_ts();
+        if matches!(&envelope, WireEnvelope::Commit { .. } | WireEnvelope::ReadReceipt { .. } | WireEnvelope::MessageDelete { .. })
+            && self.relay_seen(&digest, now)?
+        {
+            return Ok(InboundAction::RelayUpdated);
+        }
 
         match envelope {
+            WireEnvelope::RelayControlV1 { conversation_id, ciphertext } =>
+                self.receive_relay_control(&conversation_id, &ciphertext, cached),
+
+            WireEnvelope::RelayDepositV1 { conversation_id, ciphertext } =>
+                self.receive_relay_exchange(&conversation_id, 2, &ciphertext),
+            WireEnvelope::RelayFetchV1 { conversation_id, ciphertext } =>
+                self.receive_relay_exchange(&conversation_id, 3, &ciphertext),
             WireEnvelope::FileV1 { conversation_id, ciphertext } => {
-                if !matches!(frame.len(), 40960 | 45056 | 49152) {
+                if !matches!(frame_len, 40960 | 45056 | 49152) {
                     return Err(SubrosaError::Padding("invalid file frame size"));
                 }
-                self.receive_file_frame(&conversation_id, &ciphertext, &digest.ok_or(SubrosaError::Serialization("missing digest"))?)?;
+                self.receive_file_frame(&conversation_id, &ciphertext, &digest)?;
                 Ok(InboundAction::FileTransferUpdated)
             }
             WireEnvelope::InviteAccept { .. } => Err(SubrosaError::Transport(
@@ -2904,7 +2944,7 @@ impl SubrosaEngine {
                 &commit_b64,
                 &member_devices,
                 &member_certs,
-                now,
+                &digest,
             ),
             WireEnvelope::ApplicationText {
                 conversation_id,
@@ -2915,7 +2955,6 @@ impl SubrosaEngine {
                 epoch_authenticator_b64,
                 mls_ciphertext_b64,
             } => {
-                let digest = digest.ok_or(SubrosaError::Serialization("missing text digest"))?;
                 if let Some(recorded) = self.storage.received_wire_digest(&message_id)? {
                     if recorded.as_slice() == digest.as_slice() {
                         return Ok(InboundAction::MessageReceived {
@@ -2924,6 +2963,9 @@ impl SubrosaEngine {
                         });
                     }
                     return Err(SubrosaError::Serialization("conflicting message ID"));
+                }
+                if self.relay_seen(&digest, now)? {
+                    return Ok(InboundAction::RelayUpdated);
                 }
                 let transaction = self
                     .storage
@@ -2945,6 +2987,9 @@ impl SubrosaEngine {
                     self.storage
                         .record_received_wire_digest(message_id, &digest)?;
                 }
+                if !matches!(action, InboundAction::ForkDetected(_)) {
+                    self.relay_record(&digest, now)?;
+                }
                 transaction
                     .commit()
                     .map_err(|err| SubrosaError::Storage(err.to_string()))?;
@@ -2958,7 +3003,7 @@ impl SubrosaEngine {
             WireEnvelope::MessageDelete {
                 conversation_id,
                 ciphertext,
-            } => self.handle_inbound_delete(&provider, &conversation_id, &ciphertext),
+            } => self.handle_inbound_delete(&provider, &conversation_id, &ciphertext, &digest),
             WireEnvelope::ReadReceipt {
                 conversation_id,
                 mls_ciphertext_b64,
@@ -2968,6 +3013,7 @@ impl SubrosaEngine {
                 &conversation_id,
                 &mls_ciphertext_b64,
                 now,
+                &digest,
             ),
             WireEnvelope::Reconnect {
                 version: 1,
@@ -3655,8 +3701,9 @@ impl SubrosaEngine {
         commit_b64: &str,
         member_devices: &[(String, String)],
         member_certs: &[MemberCertEntry],
-        now: i64,
+        digest: &[u8],
     ) -> Result<InboundAction> {
+        let now = current_unix_ts();
         let mut conv = self
             .storage
             .get_conversation(conversation_id)?
@@ -3764,6 +3811,7 @@ impl SubrosaEngine {
                 conv.epoch_authenticator = Some(epoch_authenticator);
                 conv.updated_at = now;
                 self.storage.upsert_conversation(&conv)?;
+                self.relay_record(digest, now)?;
                 transaction
                     .commit()
                     .map_err(|err| SubrosaError::Storage(err.to_string()))?;
@@ -3855,6 +3903,9 @@ impl SubrosaEngine {
                     created_at,
                     ..
                 } = inner;
+                if self.cleared_through(conversation_id)?.is_some_and(|cutoff| created_at <= cutoff) {
+                    return Ok(InboundAction::MessagesDeleted(conversation_id.to_owned()));
+                }
                 let created_at = if created_at > 0 { created_at } else { now };
                 if let Some(clean_name) = resolved_display_name
                     .as_deref()
@@ -3974,6 +4025,7 @@ impl SubrosaEngine {
         conversation_id: &str,
         mls_ciphertext_b64: &str,
         now: i64,
+        digest: &[u8],
     ) -> Result<InboundAction> {
         let conv = self
             .storage
@@ -3983,6 +4035,7 @@ impl SubrosaEngine {
         let mls_ct = URL_SAFE_NO_PAD
             .decode(mls_ciphertext_b64)
             .map_err(|_| SubrosaError::Serialization("invalid receipt mls ciphertext"))?;
+        let tx = self.storage.connection().unchecked_transaction()?;
         match MlsService::process_incoming(provider, &mut group, &mls_ct, &|_| false)? {
             ProcessedMlsEvent::ApplicationMessage { plaintext, .. } => {
                 let payload: ReadReceiptPayload = serde_json::from_slice(&plaintext)
@@ -4002,6 +4055,8 @@ impl SubrosaEngine {
                 } else {
                     0
                 };
+                self.relay_record(digest, now)?;
+                tx.commit()?;
                 Ok(InboundAction::ReadReceiptReceived {
                     conversation_id: conversation_id.to_owned(),
                     count,
@@ -4457,6 +4512,31 @@ mod tests {
     }
 
     #[test]
+    fn clear_keeps_newer_text_and_suppresses_late_replays() -> Result<()> {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let (mut alice, _) = init_test_engine(a.path(), "A", 'a')?;
+        let (mut bob, ep) = init_test_engine(b.path(), "B", 'b')?;
+        let (chat, _) = setup_paired_verified_chat(&mut alice, &mut bob, &ep)?;
+        alice.queue_text_message(&chat, "Alt")?;
+        let old = alice.seal_outbound_item_payload(&alice.storage().list_due_outbound(i64::MAX)?[0])?;
+        alice.delete_for_everyone(&chat, &[], true)?;
+        let clear = alice.seal_outbound_item_payload(&alice.storage().list_due_outbound(i64::MAX)?[0])?;
+        let new_id = alice.queue_text_message(&chat, "Neu")?;
+        let new_item = alice.storage().list_due_outbound(i64::MAX)?.into_iter()
+            .find(|row| row.related_message_id.as_ref() == Some(&new_id))
+            .ok_or(SubrosaError::Serialization("missing fresh message"))?;
+        bob.process_incoming_wire_frame(&alice.seal_outbound_item_payload(&new_item)?)?;
+        for frame in [&clear, &old, &clear, &old] {
+            bob.process_incoming_wire_frame(frame)?;
+        }
+        let messages = bob.storage().list_messages(&chat)?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body_text, "Neu");
+        Ok(())
+    }
+
+    #[test]
     fn lost_ack_is_recovered_by_resealing_the_original_queued_text() -> Result<()> {
         use crate::queue::{
             MAX_RETRY_ATTEMPTS, OutboundAttemptResult, finalize_outbound_batch,
@@ -4662,7 +4742,7 @@ mod tests {
         Ok(())
     }
 
-    fn setup_paired_verified_chat(
+    pub(super) fn setup_paired_verified_chat(
         alice: &mut SubrosaEngine,
         bob: &mut SubrosaEngine,
         invite_ep: &EndpointHandle,
@@ -4985,7 +5065,7 @@ mod tests {
         Ok(())
     }
 
-    fn init_test_engine(
+    pub(super) fn init_test_engine(
         dir: &std::path::Path,
         name: &str,
         last_char: char,
@@ -5008,7 +5088,7 @@ mod tests {
         Ok((engine, ep))
     }
 
-    fn deliver_due_frames(sender: &SubrosaEngine, peers: &[&SubrosaEngine]) -> Result<usize> {
+    pub(super) fn deliver_due_frames(sender: &SubrosaEngine, peers: &[&SubrosaEngine]) -> Result<usize> {
         let due = sender.storage().list_due_outbound(i64::MAX)?;
         let mut delivered = 0usize;
         for item in &due {

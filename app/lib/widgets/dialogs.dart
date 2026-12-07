@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'relay_settings_dialog.dart';
+
 import '../bridge/api.dart' as api;
 import 'network_help.dart' as help;
 
@@ -1194,6 +1196,8 @@ class _ContactSecurityDialogState extends State<_ContactSecurityDialog> {
 String? outgoingQueueLabel(api.MessageDto message) => switch (message.deliveryDetail) {
   'waiting_for_peer' => 'Wartet auf Gegenstelle',
   'stored_locally' => 'Lokal gespeichert',
+  'relay_stored' => 'Im Kreis hinterlegt',
+  'relay_delivered' => 'Über Kreis zugestellt',
   'retry_available' || 'failed' => 'Versand fehlgeschlagen',
   _ => switch (message.deliveryStatus) {
     'queued' => 'Lokal gespeichert',
@@ -1520,6 +1524,14 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
                           setState(() => _secondProfileCreated = true);
                         }
                       },
+              ),
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                icon: const Icon(Icons.hub_outlined, size: 18),
+                label: const Text('Kreis-Zustellung…'),
+                onPressed: _saving ? null : () => showRelaySettingsDialog(context),
               ),
             ),
             if (_secondProfileCreated)

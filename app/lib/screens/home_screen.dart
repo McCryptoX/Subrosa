@@ -1408,8 +1408,10 @@ class _MessageBubble extends StatelessWidget {
 
     final bool isRead = readReceiptsEnabled && message.readAt != null;
     final bool isDelivered =
-        message.deliveryDetail == null && message.deliveryStatus == 'delivered';
-    final bool isFailed = message.deliveryStatus == 'failed';
+        (message.deliveryDetail == null || message.deliveryDetail == 'relay_delivered') &&
+        message.deliveryStatus == 'delivered';
+    final bool isFailed = message.deliveryStatus == 'failed' &&
+        message.deliveryDetail != 'relay_stored';
     final String? pendingLabel = outgoingQueueLabel(message);
     final Color metaColor =
         (mine ? scheme.onPrimaryContainer : scheme.onSurfaceVariant)
