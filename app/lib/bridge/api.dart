@@ -7,7 +7,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `flush_unlocked`, `flush_with_transport`, `list_conversation_dtos`, `list_message_dtos`, `network_config_from_dto`, `offline`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_transport_with_retry`, `stop_network_inner`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `flush_unlocked`, `flush_with_transport`, `list_conversation_dtos`, `list_message_dtos`, `network_config_from_dto`, `offline`, `resolve_invite_token_for_session`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_transport_with_retry`, `stop_network_inner`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -89,7 +89,7 @@ Future<ProfileStatusDto> getProfileStatus({required String dataDir}) =>
 Future<ConnectionTelemetryDto> getConnectionTelemetry() =>
     RustLib.instance.api.crateApiGetConnectionTelemetry();
 
-/// Generates a Zero-Metadata, time-limited single-use `subrosa://invite/...` token on a
+/// Generates a Zero-Metadata, time-limited single-use `subrosa://inv2/...` token on a
 /// dedicated rotatable invite endpoint.
 ///
 /// # Errors
@@ -97,15 +97,7 @@ Future<ConnectionTelemetryDto> getConnectionTelemetry() =>
 Future<String> createOneTimeInvite({required int ttlHours}) =>
     RustLib.instance.api.crateApiCreateOneTimeInvite(ttlHours: ttlHours);
 
-/// Exports this device's legacy `subrosa://bundle/...` token (fallback compatibility).
-///
-/// # Errors
-/// Returns an error if the profile is locked or no live receiving address exists yet.
-Future<String> exportMyContactBundle() =>
-    RustLib.instance.api.crateApiExportMyContactBundle();
-
-/// Imports either a single-use `subrosa://invite/...` or legacy `subrosa://bundle/...` token,
-/// starts a group-backed 1:1 conversation, and triggers delivery.
+/// Fetches a compact single-use invitation, starts a direct chat, and triggers delivery.
 ///
 /// # Errors
 /// Returns an error if the profile is locked or the invitation token is invalid/expired.
@@ -160,7 +152,7 @@ Future<void> setAccountVerified({
   verified: verified,
 );
 
-/// Creates a 3+ person serverless group chat from a title and 2+ single-use `subrosa://invite/...` tokens.
+/// Creates a 3+ person serverless group chat from a title and 2+ single-use `subrosa://inv2/...` tokens.
 ///
 /// # Errors
 /// Returns an error if locked, input tokens are invalid/duplicate, or MLS setup fails.
@@ -172,7 +164,7 @@ Future<GroupCreatedDto> createGroupChat({
   inviteTokens: inviteTokens,
 );
 
-/// Adds a new member to an existing group chat using their single-use `subrosa://invite/...` token.
+/// Adds a new member to an existing group chat using their single-use `subrosa://inv2/...` token.
 ///
 /// # Errors
 /// Returns an error if locked, the conversation is not a group, or the invite is invalid/duplicate.

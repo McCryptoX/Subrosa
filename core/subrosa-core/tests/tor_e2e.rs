@@ -20,7 +20,8 @@ use subrosa_core::{
     engine::{InboundAction, SubrosaEngine},
     error::{Result, SubrosaError},
     keystore::{Argon2Params, Argon2idMasterPasswordProvider},
-    transport::{NetworkConfig, ProxyConfig, SubrosaTransport, TransportMode},
+    storage::current_unix_ts,
+    transport::{InviteStreamExchange, InviteStreamReply, NetworkConfig, ProxyConfig, SubrosaTransport, TransportMode},
 };
 use tempfile::tempdir;
 use tokio::{
@@ -177,6 +178,19 @@ async fn recv_and_process(
     engine.process_incoming_wire_frame(&frame)
 }
 
+async fn reply_to_invite_exchange(
+    engine: &SubrosaEngine,
+    rx: &mut mpsc::Receiver<InviteStreamExchange>,
+) -> Result<()> {
+    let (frame, tx) = tokio::time::timeout(Duration::from_secs(90), rx.recv())
+        .await
+        .map_err(|_| SubrosaError::Transport("timed out waiting for invite exchange".into()))?
+        .ok_or_else(|| SubrosaError::Transport("invite exchange channel closed".into()))?;
+    let reply: InviteStreamReply = engine.handle_incoming_invite_exchange(&frame)?;
+    tx.send(reply)
+        .map_err(|_| SubrosaError::Transport("invite reply channel closed".into()))
+}
+
 async fn run_two_peer_tor_conversation(
     alice_net: NetworkConfig,
     bob_net: NetworkConfig,
@@ -230,7 +244,7 @@ async fn run_two_peer_tor_conversation(
         Argon2Params::fast_for_tests(),
     );
 
-    let alice = SubrosaEngine::open_or_initialize(
+    let mut alice = SubrosaEngine::open_or_initialize(
         &alice_dir.path().join("subrosa.db"),
         &alice_dir.path().join("salt.bin"),
         &alice_ks,
@@ -238,7 +252,7 @@ async fn run_two_peer_tor_conversation(
         "Alice Mac",
         alice_transport.local_endpoint(),
     )?;
-    let bob = SubrosaEngine::open_or_initialize(
+    let mut bob = SubrosaEngine::open_or_initialize(
         &bob_dir.path().join("subrosa.db"),
         &bob_dir.path().join("salt.bin"),
         &bob_ks,
@@ -247,22 +261,23 @@ async fn run_two_peer_tor_conversation(
         bob_transport.local_endpoint(),
     )?;
 
-    let bob_bundle = bob.export_contact_bundle()?;
-    let alice_bundle = alice.export_contact_bundle()?;
-    let (bob_acc, bob_dev, bob_key_package, code_ab) = alice.import_contact_bundle(&bob_bundle)?;
-    let (_, _, _, code_ba) = bob.import_contact_bundle(&alice_bundle)?;
-    assert_eq!(code_ab, code_ba);
-
-    // 1. Alice creates group-first 1:1 conversation & delivers Welcome over live Tor.
-    let conv_id = alice.create_conversation(
-        "direct",
-        Some("Bob"),
-        &[(&bob_acc, &bob_dev, &bob_key_package)],
+    let (invite_tx, mut invite_rx) = mpsc::channel(16);
+    let invite_endpoint = bob_transport.ensure_invite_exchange_endpoint(1, invite_tx).await?;
+    bob_transport.wait_until_invite_reachable(Duration::from_secs(150)).await?;
+    let invite = bob.create_compact_one_time_invite(&invite_endpoint, 3600)?;
+    let (compact, endpoint, ephemeral, request) =
+        SubrosaEngine::prepare_compact_invite_fetch(&invite, current_unix_ts())?;
+    let (response, ()) = tokio::try_join!(
+        alice_transport.exchange_invite_frame(&endpoint, &request),
+        reply_to_invite_exchange(&bob, &mut invite_rx),
     )?;
-    flush_with_tor_retries(&alice, &alice_transport).await?;
-
-    let join_action = recv_and_process(&bob, &mut bob_rx).await?;
-    assert_eq!(join_action, InboundAction::JoinedConversation(conv_id.clone()));
+    let bundle = SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral, &response)?;
+    let (conv_id, _, code_ab) = alice.accept_one_time_invite_and_start_chat(bundle, Some("Bob"))?;
+    tokio::try_join!(
+        flush_with_tor_retries(&alice, &alice_transport),
+        reply_to_invite_exchange(&bob, &mut invite_rx),
+    )?;
+    assert_eq!(bob.compute_conversation_safety_code(&conv_id)?.as_deref(), Some(code_ab.as_str()));
 
     // 2. Alice -> Bob PQ-hybrid + MLS 4-KB-padded text message over live Tor.
     alice.queue_text_message(&conv_id, "Hallo Bob über Subrosa PQ-MLS!")?;

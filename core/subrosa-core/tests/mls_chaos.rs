@@ -19,6 +19,7 @@ use subrosa_core::{
     crypto::ENVELOPE_OVERHEAD_LEN,
     engine::SubrosaEngine,
     error::{Result, SubrosaError},
+    identity::OneTimeInviteToken,
     keystore::{Argon2Params, Argon2idMasterPasswordProvider},
     mls::{
         BranchSummary, CommitCandidate, ForkStatus, MembershipEvent, MembershipEventKind,
@@ -26,10 +27,23 @@ use subrosa_core::{
         detect_fork, reconcile_membership_remove_wins, select_canonical_commit,
         select_pcs_update_leader,
     },
-    storage::{OutboundQueueItem, Storage},
-    transport::EndpointHandle,
+    storage::{OutboundQueueItem, Storage, current_unix_ts},
+    transport::{EndpointHandle, InviteStreamReply},
 };
 use tempfile::tempdir;
+
+fn fetch_test_invite(
+    engine: &mut SubrosaEngine,
+    endpoint: &EndpointHandle,
+) -> Result<OneTimeInviteToken> {
+    let token = engine.create_compact_one_time_invite(endpoint, 3600)?;
+    let (compact, _, ephemeral, request) =
+        SubrosaEngine::prepare_compact_invite_fetch(&token, current_unix_ts())?;
+    let InviteStreamReply::Payload(response) = engine.handle_incoming_invite_exchange(&request)? else {
+        return Err(SubrosaError::Transport("expected invite bundle".into()));
+    };
+    SubrosaEngine::verify_fetched_invite_response(&compact, &ephemeral, &response)
+}
 
 /// Minimal deterministic 64-bit `SplitMix64` PRNG so every chaos failure is reproducible by seed.
 struct DeterministicRng {
@@ -412,10 +426,10 @@ fn chaos_engine_three_party_reorder_drop_duplicate_and_corrupt_frames() -> Resul
         let (mut bob, ep_b) = init_test_engine(dir_b.path(), "Bob", 'b')?;
         let (mut carol, ep_c) = init_test_engine(dir_c.path(), "Carol", 'c')?;
 
-        let inv_b = bob.create_one_time_invite(&ep_b, 3600)?;
-        let inv_c = carol.create_one_time_invite(&ep_c, 3600)?;
+        let inv_b = fetch_test_invite(&mut bob, &ep_b)?;
+        let inv_c = fetch_test_invite(&mut carol, &ep_c)?;
         let (conv_id, member_count) =
-            alice.create_group_from_invites("ChaosMesh", &[inv_b, inv_c])?;
+            alice.create_group_from_invites("ChaosMesh", vec![inv_b, inv_c])?;
         assert_eq!(member_count, 3);
         assert_eq!(deliver_all_due(&alice, &[&bob, &carol])?, 2);
 
@@ -614,9 +628,9 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
         let (mut carol, ep_c) = init_test_engine(dir_c.path(), "Carol", 'c')?;
         let (mut dave, ep_d) = init_test_engine(dir_d.path(), "Dave", 'd')?;
 
-        let inv_b = bob.create_one_time_invite(&ep_b, 3600)?;
-        let inv_c = carol.create_one_time_invite(&ep_c, 3600)?;
-        let (conv_id, _) = alice.create_group_from_invites("AsyncOps", &[inv_b, inv_c])?;
+        let inv_b = fetch_test_invite(&mut bob, &ep_b)?;
+        let inv_c = fetch_test_invite(&mut carol, &ep_c)?;
+        let (conv_id, _) = alice.create_group_from_invites("AsyncOps", vec![inv_b, inv_c])?;
         assert_eq!(deliver_all_due(&alice, &[&bob, &carol])?, 2);
 
         // 1. Long offline queue: Bob goes completely offline while Alice & Carol exchange 20 messages.
@@ -641,8 +655,8 @@ fn chaos_delayed_commits_long_offline_queues_and_paused_membership_bursts() -> R
 
         // 3. Alice adds Dave (epoch 1 -> 2), delivering InviteAccept to Dave FIRST while
         //    Alice's Commit to Bob & Carol is delayed on slow circuits!
-        let inv_d = dave.create_one_time_invite(&ep_d, 3600)?;
-        let _ = alice.add_member_to_group_by_invite(&conv_id, &inv_d)?;
+        let inv_d = fetch_test_invite(&mut dave, &ep_d)?;
+        let _ = alice.add_member_to_group_by_invite(&conv_id, inv_d)?;
         assert_eq!(deliver_targeted_only(&alice, &dave, Some("invite_accept"))?, 1);
 
         // Dave (already at epoch 2!) immediately bursts 3 messages that overtake Alice's Commit

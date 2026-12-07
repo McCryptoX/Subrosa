@@ -281,7 +281,7 @@ Future<api.ContactAddedDto?> showAddContactDialog(BuildContext context) {
   );
 }
 
-/// Creates a 3+ person serverless group chat from a group title and 2+ `subrosa://invite/...` tokens.
+/// Creates a 3+ person serverless group chat from a group title and 2+ `subrosa://inv2/...` tokens.
 Future<api.GroupCreatedDto?> showCreateGroupDialog(BuildContext context) {
   return showDialog<api.GroupCreatedDto>(
     context: context,
@@ -498,7 +498,7 @@ class _CreateGroupDialogState extends State<_CreateGroupDialog> {
   }
 }
 
-/// Adds a single new member to an existing group chat using their `subrosa://invite/...` token.
+/// Adds a single new member to an existing group chat using their `subrosa://inv2/...` token.
 Future<String?> showAddGroupMemberDialog(
   BuildContext context, {
   required String conversationId,
@@ -589,7 +589,7 @@ class _AddGroupMemberDialogState extends State<_AddGroupMemberDialog> {
               minLines: 3,
               maxLines: 5,
               decoration: const InputDecoration(
-                labelText: 'Einladungs-Token (subrosa://inv2/... oder subrosa://invite/...)',
+                labelText: 'Einladungs-Token (subrosa://inv2/...)',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -722,7 +722,7 @@ class _AddContactDialogState extends State<_AddContactDialog> {
               minLines: 3,
               maxLines: 5,
               decoration: const InputDecoration(
-                labelText: 'Einladungs-Token (subrosa://inv2/... oder subrosa://invite/...)',
+                labelText: 'Einladungs-Token (subrosa://inv2/...)',
                 border: OutlineInputBorder(),
               ),
             ),

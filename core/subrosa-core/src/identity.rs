@@ -1,6 +1,6 @@
 //! Two-tier Zero-Metadata identity (`NSA CNSA 2.0+`):
 //! Hybrid `RootIdentityKey` (`Ed25519 + ML-DSA-87`), doubly-signed `DeviceCert`,
-//! single-use `OneTimeInviteToken` (`subrosa://invite/...`), and safety emojis.
+//! compact single-use invites, and safety emojis.
 
 use std::fmt;
 
@@ -23,11 +23,10 @@ use crate::{
     transport::EndpointHandle,
 };
 
-const INVITE_PREFIX: &str = "subrosa://invite/";
 /// Prefix for compact (< 250-byte, QR-sized) v2 rendezvous invite tokens.
 pub const COMPACT_INVITE_PREFIX: &str = "subrosa://inv2/";
 const DEVICE_CERT_VERSION: u16 = 2;
-const INVITE_VERSION: u16 = 1;
+pub(crate) const INVITE_BUNDLE_VERSION: u16 = 1;
 const COMPACT_INVITE_VERSION: u16 = 2;
 const ED25519_PK_LEN: usize = 32;
 const MLDSA87_VK_LEN: usize = 2592;
@@ -357,7 +356,7 @@ impl DeviceCert {
     }
 }
 
-/// Time-limited, single-use Zero-Metadata contact invitation (`subrosa://invite/...`).
+/// Single-use invitation bundle fetched using a compact contact invitation.
 ///
 /// Intentionally carries NO plaintext display name; display pseudonym is shared strictly E2EE
 /// inside the encrypted handshake frame.
@@ -391,47 +390,6 @@ impl fmt::Debug for OneTimeInviteToken {
             .field("invite_endpoint", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
-    }
-}
-
-impl OneTimeInviteToken {
-    /// Encodes the single-use invite token into `subrosa://invite/...`.
-    ///
-    /// # Errors
-    /// Returns [`SubrosaError::Serialization`] if serialization fails.
-    pub fn encode_token(&self) -> Result<String> {
-        let json = serde_json::to_vec(self)
-            .map_err(|_| SubrosaError::Serialization("invite encode failed"))?;
-        Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
-    }
-
-    /// Parses and cryptographically validates a `subrosa://invite/...` token.
-    ///
-    /// # Errors
-    /// Returns [`SubrosaError`] if malformed, unsupported version, or `DeviceCert` fails verification.
-    pub fn decode_token(token: &str) -> Result<Self> {
-        let trimmed = token.trim();
-        let encoded = trimmed
-            .strip_prefix(INVITE_PREFIX)
-            .ok_or(SubrosaError::Serialization("missing subrosa invite prefix"))?;
-        let raw = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| SubrosaError::Serialization("invalid base64 invite"))?;
-        let invite: Self = serde_json::from_slice(&raw)
-            .map_err(|_| SubrosaError::Serialization("invalid invite json"))?;
-        if invite.version != INVITE_VERSION {
-            return Err(SubrosaError::Serialization("unsupported invite version"));
-        }
-        let _ = EndpointHandle::parse(&invite.invite_endpoint)?;
-        let secret = URL_SAFE_NO_PAD
-            .decode(&invite.invite_secret_b64)
-            .map_err(|_| SubrosaError::Serialization("invalid invite secret"))?;
-        if secret.len() != 32 {
-            return Err(SubrosaError::Serialization("invalid invite secret length"));
-        }
-        let root_pk = invite.device_cert.extract_root_pubkey()?;
-        invite.device_cert.verify(&root_pk)?;
-        Ok(invite)
     }
 }
 
@@ -688,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn one_time_invite_token_roundtrip_and_symmetric_emojis() -> Result<()> {
+    fn fetched_invite_bundle_roundtrip_and_symmetric_emojis() -> Result<()> {
         let (_s1, r1) = RootIdentityKey::generate()?;
         let (_s2, r2) = RootIdentityKey::generate()?;
         let pq = PqTransportKeypair::from_device_seed(&[3u8; 32])?;
@@ -718,8 +676,8 @@ mod tests {
             expires_at: 99_999,
             device_cert: cert,
         };
-        let encoded = token.encode_token()?;
-        let decoded = OneTimeInviteToken::decode_token(&encoded)?;
+        let encoded = crate::crypto::encode_wire(&token)?;
+        let decoded: OneTimeInviteToken = crate::crypto::decode_wire(&encoded)?;
         assert_eq!(decoded.invite_id, "inv-1");
 
         let e_ab = compute_verification_emojis(&r1.verifying_key_bytes(), &r2.verifying_key_bytes());

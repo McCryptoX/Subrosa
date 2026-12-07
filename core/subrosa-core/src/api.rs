@@ -19,7 +19,7 @@ use crate::{
     crypto::compute_verification_code,
     engine::{PENDING_ENDPOINT_PLACEHOLDER, SubrosaEngine},
     error::{Result, SubrosaError},
-    identity::{COMPACT_INVITE_PREFIX, compute_verification_emojis},
+    identity::{OneTimeInviteToken, compute_verification_emojis},
     keystore::{Argon2Params, Argon2idMasterPasswordProvider, KeyStoreProvider},
     queue::{
         OutboundAttemptResult, PreparedTarget, finalize_outbound_batch, prepare_due_outbound_batch,
@@ -940,7 +940,7 @@ pub async fn get_connection_telemetry() -> ConnectionTelemetryDto {
     }
 }
 
-/// Generates a Zero-Metadata, time-limited single-use `subrosa://invite/...` token on a
+/// Generates a Zero-Metadata, time-limited single-use `subrosa://inv2/...` token on a
 /// dedicated rotatable invite endpoint.
 ///
 /// # Errors
@@ -979,17 +979,14 @@ pub async fn create_one_time_invite(ttl_hours: u32) -> std::result::Result<Strin
     unlocked
         .engine
         .create_compact_one_time_invite(&invite_ep, ttl_secs)
-        .map(|(compact, _full)| compact)
         .map_err(sanitize_user_error)
 }
 
-async fn resolve_invite_token_for_session(raw_token: &str) -> std::result::Result<String, String> {
-    let trimmed = raw_token.trim();
-    if !trimmed.starts_with(COMPACT_INVITE_PREFIX) {
-        return Ok(trimmed.to_owned());
-    }
+async fn resolve_invite_token_for_session(
+    raw_token: &str,
+) -> std::result::Result<OneTimeInviteToken, String> {
     let (compact, invite_ep, ephemeral_pq, req_frame) =
-        SubrosaEngine::prepare_compact_invite_fetch(trimmed, current_unix_ts())
+        SubrosaEngine::prepare_compact_invite_fetch(raw_token, current_unix_ts())
             .map_err(sanitize_user_error)?;
     let transport = {
         let net = session().network.lock().await;
@@ -1006,29 +1003,7 @@ async fn resolve_invite_token_for_session(raw_token: &str) -> std::result::Resul
         .map_err(sanitize_user_error)
 }
 
-/// Exports this device's legacy `subrosa://bundle/...` token (fallback compatibility).
-///
-/// # Errors
-/// Returns an error if the profile is locked or no live receiving address exists yet.
-pub async fn export_my_contact_bundle() -> std::result::Result<String, String> {
-    let guard = session().profile.lock().await;
-    let unlocked = guard
-        .as_ref()
-        .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
-    if !unlocked.engine.has_live_endpoint() {
-        return Err(
-            "Bitte zuerst die Netzwerkverbindung starten, bis Status 'Bereit' erreicht ist."
-                .into(),
-        );
-    }
-    unlocked
-        .engine
-        .export_contact_bundle()
-        .map_err(sanitize_user_error)
-}
-
-/// Imports either a single-use `subrosa://invite/...` or legacy `subrosa://bundle/...` token,
-/// starts a group-backed 1:1 conversation, and triggers delivery.
+/// Fetches a compact single-use invitation, starts a direct chat, and triggers delivery.
 ///
 /// # Errors
 /// Returns an error if the profile is locked or the invitation token is invalid/expired.
@@ -1050,7 +1025,7 @@ pub async fn add_contact_and_start_chat(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .accept_invite_or_bundle_and_start_chat(&resolved_token, custom_title.as_deref())
+            .accept_one_time_invite_and_start_chat(resolved_token, custom_title.as_deref())
             .map_err(sanitize_user_error)?
     };
 
@@ -1135,7 +1110,7 @@ pub async fn set_account_verified(
         .map_err(sanitize_user_error)
 }
 
-/// Creates a 3+ person serverless group chat from a title and 2+ single-use `subrosa://invite/...` tokens.
+/// Creates a 3+ person serverless group chat from a title and 2+ single-use `subrosa://inv2/...` tokens.
 ///
 /// # Errors
 /// Returns an error if locked, input tokens are invalid/duplicate, or MLS setup fails.
@@ -1156,7 +1131,7 @@ pub async fn create_group_chat(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .create_group_from_invites(&clean_title, &resolved_tokens)
+            .create_group_from_invites(&clean_title, resolved_tokens)
             .map_err(sanitize_user_error)?
     };
     trigger_background_flush();
@@ -1167,7 +1142,7 @@ pub async fn create_group_chat(
     })
 }
 
-/// Adds a new member to an existing group chat using their single-use `subrosa://invite/...` token.
+/// Adds a new member to an existing group chat using their single-use `subrosa://inv2/...` token.
 ///
 /// # Errors
 /// Returns an error if locked, the conversation is not a group, or the invite is invalid/duplicate.
@@ -1184,7 +1159,7 @@ pub async fn add_group_member(
             .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
         unlocked
             .engine
-            .add_member_to_group_by_invite(&conversation_id, &resolved_token)
+            .add_member_to_group_by_invite(&conversation_id, resolved_token)
             .map_err(sanitize_user_error)?
     };
     trigger_background_flush();
@@ -1649,8 +1624,8 @@ fn sanitize_user_error(err: SubrosaError) -> String {
             "invite_pin_mismatch" | "invite_binding_mismatch" => {
                 "Sicherheitswarnung: Identitäts-Prüfsumme der Gegenstelle stimmt nicht mit der Einladung überein (abgebrochen).".into()
             }
-            "compact_invite_requires_fetch" => {
-                "Bitte verbinde dich mit dem Netzwerk, um das Schlüsselpaket dieser Kurz-Einladung abzurufen.".into()
+            "missing compact invite prefix" => {
+                "Dieses Einladungsformat wird nicht unterstützt. Bitte eine neue QR-Einladung anfordern.".into()
             }
             _ => "Die Einladung oder Datei konnte nicht gelesen werden (bitte Format prüfen)."
                 .into(),
