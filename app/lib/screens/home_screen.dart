@@ -539,7 +539,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const Color(0xFFFCD34D),
             ),
           'bootstrapping' => (
-              'Bootstrapping',
+              'Empfang wird eingerichtet…',
               const Color(0xFF453214),
               const Color(0xFFFCD34D),
             ),

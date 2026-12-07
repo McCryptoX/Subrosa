@@ -434,7 +434,14 @@ class _ConnectionMonitorPanelState extends State<ConnectionMonitorPanel>
 
   Widget _buildCircuitHero(api.ConnectionTelemetryDto t) {
     final (String badgeText, Color accentColor) = switch (t.networkState) {
-      'online' => ('SCHALTKREIS AKTIV', const Color(0xFF34D399)),
+      'online' => switch (t.mainEndpointState) {
+          'published' => ('SCHALTKREIS AKTIV', const Color(0xFF34D399)),
+          'degraded_retry' => (
+              'EMPFANG WIRD ERNEUERT',
+              const Color(0xFFFCD34D),
+            ),
+          _ => ('ENDPUNKT WIRD VERÖFFENTLICHT', const Color(0xFFFCD34D)),
+        },
       'connecting' => (
           'AUFBAU LÄUFT · ${t.bootstrapPercent} %',
           const Color(0xFFFCD34D),
@@ -846,8 +853,7 @@ class _CircuitVisualizerPainter extends CustomPainter {
     final bool h1On = isOnline || (isConnecting && pct >= 15);
     final bool h2On = isOnline || (isConnecting && pct >= 45);
     final bool h3On = isOnline || (isConnecting && pct >= 75);
-    final bool mainOn = telemetry.mainEndpointState == 'published' ||
-        telemetry.mainEndpointState == 'degraded_retry';
+    final bool mainOn = telemetry.mainEndpointState == 'published';
     final bool inviteOn = telemetry.inviteEndpointState == 'published';
 
     final Path seg1 = _curveBetween(pLocal, pHop1, -14);

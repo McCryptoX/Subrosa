@@ -1383,7 +1383,9 @@ fn spawn_cgnat_keepalive(client: Arc<TorClient<PreferredRuntime>>) -> JoinHandle
 fn map_hs_state(state: State, ever_published: bool) -> ReachabilityState {
     match state {
         State::Running | State::DegradedReachable => ReachabilityState::Published,
-        State::Bootstrapping if !ever_published => ReachabilityState::Bootstrapping,
+        State::Bootstrapping | State::Shutdown if !ever_published => {
+            ReachabilityState::Bootstrapping
+        }
         _ => ReachabilityState::DegradedRetry,
     }
 }
@@ -1419,7 +1421,11 @@ fn spawn_endpoint_status_watcher(
             *current = Some(next);
             match next {
                 ReachabilityState::Published => {
-                    let event = if ever_published { "wieder erreichbar" } else { "veröffentlicht" };
+                    let event = if ever_published {
+                        "wieder erreichbar"
+                    } else {
+                        "veröffentlicht"
+                    };
                     guard.push_event("info", format!("{name} {event}"));
                     ever_published = true;
                 }
@@ -1797,13 +1803,22 @@ mod tests {
             map_hs_state(State::Bootstrapping, true),
             ReachabilityState::DegradedRetry
         );
-        assert_eq!(map_hs_state(State::Running, true), ReachabilityState::Published);
-        assert_eq!(map_hs_state(State::Shutdown, true), ReachabilityState::DegradedRetry);
+        assert_eq!(
+            map_hs_state(State::Running, true),
+            ReachabilityState::Published
+        );
+        assert_eq!(
+            map_hs_state(State::Shutdown, true),
+            ReachabilityState::DegradedRetry
+        );
     }
 
     #[test]
     fn map_hs_state_treats_degraded_reachable_as_published_and_recovering_as_retry() {
-        assert_eq!(map_hs_state(State::Running, false), ReachabilityState::Published);
+        assert_eq!(
+            map_hs_state(State::Running, false),
+            ReachabilityState::Published
+        );
         assert_eq!(
             map_hs_state(State::DegradedReachable, false),
             ReachabilityState::Published
