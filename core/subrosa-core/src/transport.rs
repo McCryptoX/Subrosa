@@ -596,6 +596,8 @@ pub struct ConnectionTelemetryState {
     pub bootstrap_phase: String,
     /// Optional blockage hint derived from Arti status (without raw node details).
     pub blocked_hint: Option<String>,
+    /// Whether Arti currently has working connections into the Tor network.
+    pub tor_ready: Option<bool>,
     /// Main endpoint reachability state.
     pub main_endpoint_state: Option<ReachabilityState>,
     /// Starting time of the latest main endpoint state, in Unix seconds.
@@ -636,6 +638,7 @@ impl ConnectionTelemetryState {
             bootstrap_percent: 0,
             bootstrap_phase: "Getrennt".into(),
             blocked_hint: None,
+            tor_ready: None,
             main_endpoint_state: None,
             main_endpoint_since_unix: None,
             main_endpoint_problem: None,
@@ -722,18 +725,96 @@ fn phase_label_for_percent(pct: u8) -> &'static str {
     }
 }
 
-fn map_blockage_hint(kind: &BlockageKind) -> Option<String> {
-    match kind {
-        BlockageKind::Disabled => None,
-        BlockageKind::Offline => Some("Keine Internetverbindung erkannt.".into()),
-        BlockageKind::Filtering => {
-            Some("Verbindung wird gefiltert (Brücken-Modus empfohlen).".into())
+fn map_blockage_hint(kind: &BlockageKind, bridge_mode: bool) -> Option<String> {
+    let hint = match (kind, bridge_mode) {
+        (BlockageKind::Disabled, _) => return None,
+        (BlockageKind::ClockSkewed, _) => {
+            "Systemzeit prüfen: Uhrzeitabweichung verhindert den Verbindungsaufbau."
         }
-        BlockageKind::ClockSkewed => {
-            Some("Systemzeit prüfen: Uhrzeitabweichung verhindert den Verbindungsaufbau.".into())
+        (BlockageKind::Offline, false) => {
+            "Keine Verbindung zum Tor-Netz. Internetverbindung, Proxy oder Firewall prüfen."
         }
-        _ => Some("Overlay-Verzeichnis oder Einstiegsknoten derzeit nicht erreichbar.".into()),
-    }
+        (BlockageKind::Offline, true) => {
+            "Die Brücke ist nicht erreichbar. Möglicherweise blockiert ein Proxy oder eine Firewall die Verbindung."
+        }
+        (BlockageKind::Filtering, false) => {
+            "Tor-Verbindungen werden blockiert oder verändert, etwa durch einen Proxy mit HTTPS-Prüfung. Eine WebTunnel-Brücke kann helfen."
+        }
+        (BlockageKind::Filtering, true) => {
+            "Die Verbindung zur Brücke wird blockiert oder verändert, etwa durch einen Proxy mit HTTPS-Prüfung."
+        }
+        (_, false) => "Das Tor-Netz ist derzeit nicht erreichbar.",
+        (_, true) => "Über die Brücke ist das Tor-Netz derzeit nicht erreichbar.",
+    };
+    Some(hint.into())
+}
+
+/// Phase label while the directory is loaded but no connection into Tor works yet.
+const PHASE_WAITING_FOR_TOR: &str = "Warte auf Verbindung zum Tor-Netz…";
+
+/// How long the main endpoint may stay unpublished before the UI explains a likely cause.
+const RECEPTION_STALL_SECS: i64 = 300;
+
+/// Hint shown when the endpoint stays unpublished although Arti reports no blockage.
+pub const RECEPTION_STALL_HINT: &str = "Der Empfang wird seit über 5 Minuten eingerichtet. Vermutlich blockiert ein Proxy oder eine Firewall die Tor-Verbindungen.";
+
+const NETWORK_HEALTH_POLL: Duration = Duration::from_secs(15);
+
+/// Keeps reporting whether Tor connections actually work after startup.
+///
+/// A cached directory lets Arti finish bootstrapping without a single working connection, so
+/// without this watcher a blocked network looks "ready" forever.
+fn spawn_network_health_watcher(
+    client: Arc<TorClient<PreferredRuntime>>,
+    telemetry: SharedTelemetry,
+    bridge_mode: bool,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(NETWORK_HEALTH_POLL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_hint: Option<String> = None;
+        loop {
+            interval.tick().await;
+            let status = client.bootstrap_status();
+            let ready = status.ready_for_traffic();
+            let blockage = status
+                .blocked()
+                .filter(|_| !ready)
+                .and_then(|b| map_blockage_hint(&b.kind(), bridge_mode).map(|hint| (hint, b.to_string())));
+            let now = current_unix_ts();
+            let mut guard = telemetry.write().await;
+            let was_ready = guard.tor_ready.replace(ready);
+            if ready && was_ready == Some(false) {
+                guard.push_event("info", "Verbindung zum Tor-Netz hergestellt");
+            }
+            if ready {
+                guard.bootstrap_percent = 100;
+                guard.bootstrap_phase = "Verbindungskern bereit".into();
+            } else {
+                guard.bootstrap_percent = frac_to_percent(status.as_frac()).min(99);
+                guard.bootstrap_phase = PHASE_WAITING_FOR_TOR.into();
+            }
+            let stalled = guard.main_endpoint_state == Some(ReachabilityState::Bootstrapping)
+                && guard
+                    .main_endpoint_since_unix
+                    .is_some_and(|since| now.saturating_sub(since) >= RECEPTION_STALL_SECS);
+            let hint = blockage
+                .as_ref()
+                .map(|(hint, _)| hint.clone())
+                .or_else(|| stalled.then(|| RECEPTION_STALL_HINT.to_owned()));
+            if hint != last_hint {
+                match (&blockage, &hint) {
+                    (Some((hint, detail)), _) => {
+                        guard.push_event("warn", format!("{hint} Arti meldet: {detail}"));
+                    }
+                    (None, Some(hint)) => guard.push_event("warn", hint.clone()),
+                    (None, None) => {}
+                }
+            }
+            guard.blocked_hint.clone_from(&hint);
+            last_hint = hint;
+        }
+    })
 }
 
 /// Incoming invite frame paired with a one-shot ACK channel so invalid invites can be
@@ -1083,6 +1164,7 @@ pub struct SubrosaTransport {
     status_watcher_task: JoinHandle<()>,
     path_paused: Arc<AtomicBool>,
     keepalive_task: JoinHandle<()>,
+    health_task: JoinHandle<()>,
     invite_service: Mutex<Option<ActiveInviteService>>,
 }
 
@@ -1107,6 +1189,7 @@ impl Drop for SubrosaTransport {
         self.listener_task.abort();
         self.status_watcher_task.abort();
         self.keepalive_task.abort();
+        self.health_task.abort();
         self.main_service.detach(self.token);
         if let Ok(mut guard) = self.invite_service.try_lock()
             && let Some(active) = guard.take()
@@ -1233,6 +1316,7 @@ impl SubrosaTransport {
         } = acquire_shared_node(state_dir, cache_dir, cfg).await?;
         let token = NEXT_TRANSPORT_TOKEN.fetch_add(1, Ordering::SeqCst);
         active_token.store(token, Ordering::SeqCst);
+        let bridge_mode = cfg.mode != TransportMode::Direct;
 
         tokio::select! {
             result = client.bootstrap() => {
@@ -1240,18 +1324,28 @@ impl SubrosaTransport {
                     SubrosaError::Transport(format!("bootstrap failed: {}", error_chain(&err)))
                 })?;
             }
-            () = watch_bootstrap_progress(&client, &telemetry) => {
+            () = watch_bootstrap_progress(&client, &telemetry, bridge_mode) => {
                 return Err(SubrosaError::Transport("bootstrap status stream closed".into()));
             }
         }
 
         {
+            // A cached directory completes bootstrap without any working connection.
+            let status = client.bootstrap_status();
+            let ready = status.ready_for_traffic();
             let mut guard = telemetry.write().await;
-            guard.bootstrap_percent = 100;
-            guard.bootstrap_phase = "Verbindungskern bereit".into();
+            guard.tor_ready = Some(ready);
             guard.blocked_hint = None;
             guard.connected_since_unix = Some(current_unix_ts());
-            guard.push_event("phase", "Netzwerkverbindung aufgebaut");
+            if ready {
+                guard.bootstrap_percent = 100;
+                guard.bootstrap_phase = "Verbindungskern bereit".into();
+                guard.push_event("phase", "Netzwerkverbindung aufgebaut");
+            } else {
+                guard.bootstrap_percent = frac_to_percent(status.as_frac()).min(99);
+                guard.bootstrap_phase = PHASE_WAITING_FOR_TOR.into();
+                guard.push_event("phase", "Tor-Verzeichnis geladen, warte auf Verbindung zum Tor-Netz");
+            }
         }
 
         let main_service = obtain_main_service(&client, &services, hs_nickname, onion_seed)?;
@@ -1275,6 +1369,8 @@ impl SubrosaTransport {
         );
         let path_paused = Arc::new(AtomicBool::new(false));
         let keepalive_task = spawn_cgnat_keepalive(Arc::clone(&client), Arc::clone(&path_paused));
+        let health_task =
+            spawn_network_health_watcher(Arc::clone(&client), Arc::clone(&telemetry), bridge_mode);
 
         Ok(Self {
             client,
@@ -1288,6 +1384,7 @@ impl SubrosaTransport {
             status_watcher_task,
             path_paused,
             keepalive_task,
+            health_task,
             invite_service: Mutex::new(None),
         })
     }
@@ -1618,13 +1715,16 @@ impl SubrosaTransport {
 async fn watch_bootstrap_progress(
     client: &TorClient<PreferredRuntime>,
     telemetry: &SharedTelemetry,
+    bridge_mode: bool,
 ) {
     let mut events = client.bootstrap_events();
     let mut last_logged_phase = None;
     let mut last_blocked: Option<String> = None;
     while let Some(status) = events.next().await {
         let pct = frac_to_percent(status.as_frac());
-        let blocked = status.blocked().and_then(|b| map_blockage_hint(&b.kind()));
+        let blocked = status
+            .blocked()
+            .and_then(|b| map_blockage_hint(&b.kind(), bridge_mode));
         let mut guard = telemetry.write().await;
         guard.bootstrap_percent = pct.max(guard.bootstrap_percent);
         guard.bootstrap_phase = phase_label_for_percent(guard.bootstrap_percent).into();
@@ -1978,6 +2078,19 @@ mod tests {
 
         let sf_line = "Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/";
         assert!(parse_bridge_line(TransportMode::BridgeSnowflake, sf_line).is_ok());
+    }
+
+    #[test]
+    fn blockage_hints_name_the_bridge_only_in_bridge_mode() {
+        let direct = map_blockage_hint(&BlockageKind::Filtering, false).unwrap_or_default();
+        let bridge = map_blockage_hint(&BlockageKind::Filtering, true).unwrap_or_default();
+        assert!(direct.contains("WebTunnel"));
+        assert!(bridge.contains("Brücke") && !bridge.contains("WebTunnel-Brücke kann"));
+        assert!(
+            map_blockage_hint(&BlockageKind::Offline, true)
+                .is_some_and(|hint| hint.contains("Brücke ist nicht erreichbar"))
+        );
+        assert_eq!(map_blockage_hint(&BlockageKind::Disabled, true), None);
     }
 
     #[test]

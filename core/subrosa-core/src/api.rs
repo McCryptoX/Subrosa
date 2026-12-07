@@ -1111,6 +1111,10 @@ fn endpoint_status(reachability: Option<ReachabilityState>, paused: bool) -> Str
 /// Exports a local report limited to sanitized status, timestamps and lifecycle events.
 pub async fn connection_diagnostic_report() -> String {
     let telemetry = get_connection_telemetry().await;
+    let tor_ready = {
+        let handle = session().network.lock().await.telemetry.clone();
+        handle.read().await.tor_ready
+    };
     let events: Vec<_> = telemetry.events.iter()
         .filter(|event| matches!(event.kind.as_str(), "phase" | "info" | "warn" | "error"))
         .map(|event| serde_json::json!({
@@ -1120,6 +1124,10 @@ pub async fn connection_diagnostic_report() -> String {
     serde_json::json!({
         "timestamp_unix": current_unix_ts(),
         "network_state": telemetry.network_state,
+        "transport_mode": telemetry.transport_mode,
+        "proxy_active": telemetry.proxy_active,
+        "tor_connections_working": tor_ready,
+        "hint": telemetry.last_error,
         "bootstrap_percent": telemetry.bootstrap_percent,
         "bootstrap_phase": telemetry.bootstrap_phase,
         "chat_reception": telemetry.main_endpoint_state,
@@ -2266,6 +2274,8 @@ mod tests {
         assert!(report.contains("Lokale Netzwerkverbindung unterbrochen"));
         assert!(!report.contains("127.0.0.1"));
         assert!(!report.contains("proxy-pass"));
+        assert!(report.contains("\"proxy_active\":true"));
+        assert!(report.contains("\"transport_mode\":\"direct\""));
         stop_network().await?;
 
         // One-time invite requires an active transport connection.
