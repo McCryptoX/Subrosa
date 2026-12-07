@@ -132,6 +132,7 @@ Das AppImage enthält die Flutter-Laufzeit, die native Bibliothek und den Brück
 | **Robuster Transport** | Eingebettetes Arti `0.49.0`, Wiederaufbau nach Verbindungsabbrüchen hinter CGNAT oder im Mobilfunk, HTTP-CONNECT-Proxy mit Anmeldung, Brücken (`WebTunnel`, `obfs4`, `Snowflake`) und Live-Verbindungsmonitor. |
 | **Automatische Brücken** | Ist das Tor-Netz blockiert, bietet Subrosa den Wechsel auf eingebaute Brücken an (erst Snowflake, dann obfs4) oder wechselt auf Wunsch selbständig. Die zuletzt funktionierende Methode wird beim nächsten Start zuerst versucht. Die eingebauten Brücken stammen aus Tors offiziellem Verteildienst. |
 | **Notfall-Sperre** | Ein Tastenkürzel sperrt sofort, leert die Zwischenablage und vergisst unter macOS das im Schlüsselbund gemerkte Passwort. Unter macOS wirkt ⌃⌥⌘L auch, wenn Subrosa im Hintergrund ist, und blendet das Fenster aus. Unter Windows und Linux wirkt Strg+Alt+Umschalt+L im aktiven Fenster. Optional sperrt sich Subrosa unter macOS bei Bildschirmsperre und Ruhezustand. |
+| **Zweites Profil (Täusch-Passwort)** | Unter **Profil & Datenschutz → Zweites Profil einrichten** bekommt ein harmloses zweites Profil ein eigenes Passwort, eigene Kontakte und eine eigene Adresse. Beim Entsperren entscheidet allein das Passwort, welches Profil sich öffnet. Im Profilordner liegen immer zwei gleich aussehende verschlüsselte Dateien, ob ein zweites Profil existiert oder nicht. Wer zur Herausgabe eines Passworts gezwungen wird, kann das des zweiten Profils nennen. |
 | **macOS-Integration** | Automatisches Entsperren über den Schlüsselbund, Menüleisten-Symbol mit Ungelesen-Zähler und per CI geprüfte neutrale Benennung in Oberfläche und App-Paket. |
 
 <details>
@@ -222,6 +223,7 @@ Ziel sind die Algorithmen nach **NSA CNSA 2.0**, kombiniert mit hybridem Schlüs
 5. **Sichtbare Felder der äußeren Hülle:** Wer den Transportschlüssel des Empfängers besitzt (der Empfänger selbst oder jemand mit Zugriff auf dessen Gerät), sieht die Routing-Felder der äußeren Hülle: Konto- und Geräte-ID des Absenders, Chat-ID, Nachrichten-ID und MLS-Epoche. Inhalte, Anzeigenamen und Zeitstempel bleiben in MLS.
 6. **Mobilgeräte und Backups:** Ohne zentrale Push-Server (APNs/FCM) ist ständige Erreichbarkeit im Hintergrund unter iOS und Android durch die Energiesparregeln der Systeme begrenzt. Eine Wiederherstellung aus `*.subrosa-backup` übernimmt den `onion_identity_seed` und ist nur zum **Ersetzen eines Geräts** gedacht. Laufen altes und wiederhergestelltes Gerät gleichzeitig, kollidieren ihre Onion-Adressen; mehrere Geräte pro Konto brauchen eigene Adressen und sind für Phase 2 geplant.
 7. **Dateien:** Inhalt, Name und Typ einer Datei sind Ende-zu-Ende-verschlüsselt, und jeder Frame hat dieselbe Größenklasse wie eine Textnachricht. Wer den Netzverkehr beobachtet, sieht aber, dass über längere Zeit viele Frames fließen, und kann daraus grob auf die Dateigröße schließen. Subrosa öffnet und analysiert empfangene Dateien nicht. Nach „Speichern unter …“ liegt die Datei unverschlüsselt auf dem Datenträger; Dateien von Kontakten können beim Öffnen in anderen Programmen gefährlich sein.
+8. **Zweites Profil:** Es schützt bei einer kurzen Kontrolle und wenn jemand die Herausgabe eines Passworts erzwingt. Ein Forensiker mit Zugriff auf die Festplatte sieht zwar nicht, ob die zweite Datei ein Profil oder Zufallsdaten enthält, kann aber an Änderungszeit und Größe erkennen, welche Datei benutzt wird. Subrosa ist Open Source: Wer die Funktion kennt, kann ein zweites Profil vermuten. Ein im Schlüsselbund gemerktes Passwort öffnet immer sein eigenes Profil; die Notfall-Sperre löscht es.
 
 ---
 
@@ -244,7 +246,7 @@ Subrosa/
 │   ├── tests/
 │   │   ├── mls_chaos.rs                    # Deterministische MLS-Chaos-, 200-Seed- und Split-Brain-Tests
 │   │   └── tor_e2e.rs                      # Live-Tests über das Tor-Netz (standardmäßig ausgeklammert)
-│   └── src/                                # api, backup, crypto, engine, error, identity, keystore, mls, queue, storage, transport
+│   └── src/                                # api, backup, crypto, engine, error, identity, keystore, mls, profile_slots, queue, storage, transport
 ├── app/                                    # Schlanke Flutter-Oberfläche (macOS, Windows, Linux; iOS/Android vorbereitet)
 │   ├── macos/Runner/                       # AppDelegate (Schlüsselbund, Menüleiste, Ausblenden)
 │   ├── linux/                              # GTK-Runner für das AppImage

@@ -7,7 +7,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `db_and_salt_paths`, `effective_network_config`, `endpoint_status`, `fallback_watchdog`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
+// These functions are ignored because they are not marked as `pub`: `bootstrap_network_task`, `build_group_member_dtos`, `create_second_profile_with_params`, `effective_network_config`, `endpoint_status`, `fallback_watchdog`, `fill_other_slots`, `flush_unlocked`, `flush_with_transport`, `is_pluggable_transport_error`, `list_conversation_dtos`, `list_message_dtos`, `message_dtos`, `network_config_from_dto`, `offline`, `open_or_create_slot`, `outbound_wait`, `recent_network_lifecycle_events`, `resolve_invite_token_for_session`, `restart_network_boxed`, `sanitize_transport_error`, `sanitize_user_error`, `scrub_onion_state`, `session`, `spawn_network_loops`, `start_network_inner`, `start_transport_with_retry`, `stop_network_inner`, `transfer_id`, `transport_error_detail`, `transport_label`, `trigger_background_flush`, `unlock_with_argon2_params`, `validate_network_config`, `with_engine`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `GlobalSession`, `NetworkRuntimeState`, `UnlockedSession`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -70,6 +70,22 @@ Future<ProfileStatusDto> restoreAccountFromBackup({
 /// # Errors
 /// Never returns an error in normal operation.
 Future<void> lockProfile() => RustLib.instance.api.crateApiLockProfile();
+
+/// Sets up a second profile on this device with its own password, replacing whatever the
+/// other profile slot holds. The new profile copies this profile's network settings, so it
+/// connects the same way (for example over bridges). The current session stays unlocked.
+///
+/// # Errors
+/// Returns an error if locked, the password is too short or opens this profile, or setup fails.
+Future<void> createSecondProfile({
+  required String masterPassword,
+  required String displayName,
+  required String deviceLabel,
+}) => RustLib.instance.api.crateApiCreateSecondProfile(
+  masterPassword: masterPassword,
+  displayName: displayName,
+  deviceLabel: deviceLabel,
+);
 
 /// Starts or restarts the anonymous overlay network node using persisted settings.
 ///
@@ -1056,7 +1072,7 @@ class ProfileStatusDto {
   /// Whether the encrypted profile is currently unlocked in memory.
   final bool unlocked;
 
-  /// Whether `<data_dir>/subrosa.db` already exists on disk.
+  /// Whether a profile (or the legacy single database) exists in the data directory.
   final bool profileExists;
 
   /// Human-readable display name.

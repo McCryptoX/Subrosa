@@ -413,6 +413,23 @@ impl Storage {
         Self::configure_and_migrate(conn, db_key, true)
     }
 
+    /// Opens an existing `SQLCipher` database without ever creating a file.
+    ///
+    /// Used to probe profile slots: a placeholder or a profile with another key fails with
+    /// [`SubrosaError::InvalidMasterPassword`] and is left untouched.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::Storage`] if the file is missing, or
+    /// [`SubrosaError::InvalidMasterPassword`] if the key does not decrypt it.
+    pub fn open_existing(path: &Path, db_key: &SecretBox<[u8; 32]>) -> Result<Self> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| SubrosaError::Storage(e.to_string()))?;
+        Self::configure_and_migrate(conn, db_key, true)
+    }
+
     /// Opens an in-memory `SQLCipher` database (useful for isolated deterministic tests).
     ///
     /// # Errors

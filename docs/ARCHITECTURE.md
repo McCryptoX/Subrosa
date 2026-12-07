@@ -115,6 +115,9 @@ Subrosa/
 9. **`0011_lock_on_system_lock.sql` (Sperren bei Bildschirmsperre):**
    - Flag `lock_on_system_lock` auf `local_account`, standardmäßig aus, weil ein gesperrtes Profil nichts empfängt. Die Notfall-Sperre selbst (⌃⌥⌘L, Menüleiste) braucht kein Schema: `AppDelegate.swift` registriert das globale Kürzel per Carbon-`RegisterEventHotKey`, blendet das Fenster aus und löscht die Schlüsselbund-Einträge nativ, bevor Flutter das Profil sperrt.
 
+
+Ohne Migration, aber mit neuem Dateilayout: `profile_slots.rs` verwaltet zwei Profilplätze (`profiles/slot-0.db`, `profiles/slot-1.db`) neben `keystore.salt`. `SubrosaEngine::open_any_slot` leitet die Schlüssel einmal ab und probiert beide Plätze; `create_second_profile` ersetzt den anderen Platz. Details in `docs/SECURITY.md`.
+
 ---
 
 ## 4. Risikopriorisierte Umsetzungs-Roadmap (Ist-Stand → Phase 2)

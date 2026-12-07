@@ -12,6 +12,7 @@ pub mod error;
 pub mod identity;
 pub mod keystore;
 pub mod mls;
+pub mod profile_slots;
 pub mod queue;
 pub mod storage;
 pub mod transport;

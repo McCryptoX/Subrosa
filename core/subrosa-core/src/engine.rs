@@ -339,6 +339,70 @@ impl SubrosaEngine {
     ) -> Result<Self> {
         let salt = read_or_create_salt(salt_path)?;
         let master_keys = keystore.unlock_master_keys(&salt)?;
+        Self::open_or_initialize_with_keys(
+            db_path,
+            &salt,
+            master_keys,
+            keystore,
+            display_name,
+            device_label,
+            endpoint,
+        )
+    }
+
+    /// Opens whichever profile slot the keystore's password decrypts, deriving the keys once.
+    ///
+    /// Returns the slot index with the engine. Placeholders and profiles with another password
+    /// are skipped without being modified.
+    ///
+    /// # Errors
+    /// Returns [`SubrosaError::InvalidMasterPassword`] if no slot opens.
+    pub fn open_any_slot(
+        slot_paths: &[std::path::PathBuf],
+        salt_path: &std::path::Path,
+        keystore: &dyn KeyStoreProvider,
+        endpoint: &EndpointHandle,
+    ) -> Result<(usize, Self)> {
+        let salt = read_existing_salt(salt_path)?;
+        let master_keys = keystore.unlock_master_keys(&salt)?;
+        for (slot, path) in slot_paths.iter().enumerate() {
+            let Ok(storage) = Storage::open_existing(path, master_keys.db_key()) else {
+                continue;
+            };
+            if let (Some(account), Some(device)) =
+                (storage.get_local_account()?, storage.get_local_device()?)
+            {
+                let engine =
+                    Self::finish_unlock(storage, master_keys, account, device, keystore, endpoint)?;
+                return Ok((slot, engine));
+            }
+        }
+        Err(SubrosaError::InvalidMasterPassword)
+    }
+
+    /// Whether the keystore's password opens the database at `db_path`. Never creates a file.
+    ///
+    /// # Errors
+    /// Returns an error if the salt is missing or key derivation fails.
+    pub fn password_opens(
+        db_path: &std::path::Path,
+        salt_path: &std::path::Path,
+        keystore: &dyn KeyStoreProvider,
+    ) -> Result<bool> {
+        let salt = read_existing_salt(salt_path)?;
+        let master_keys = keystore.unlock_master_keys(&salt)?;
+        Ok(Storage::open_existing(db_path, master_keys.db_key()).is_ok())
+    }
+
+    fn open_or_initialize_with_keys(
+        db_path: &std::path::Path,
+        salt: &[u8; 32],
+        master_keys: MasterKeyMaterial,
+        keystore: &dyn KeyStoreProvider,
+        display_name: &str,
+        device_label: &str,
+        endpoint: &EndpointHandle,
+    ) -> Result<Self> {
         let storage = Storage::open(db_path, master_keys.db_key())?;
 
         if let (Some(account), Some(device)) =
@@ -4108,6 +4172,13 @@ struct DecodedInvite {
     endpoint_handle: String,
     kp_bytes: Vec<u8>,
     hop_device_id: String,
+}
+
+fn read_existing_salt(salt_path: &std::path::Path) -> Result<[u8; 32]> {
+    std::fs::read(salt_path)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| SubrosaError::Keystore("corrupted keystore salt length"))
 }
 
 fn read_or_create_salt(salt_path: &std::path::Path) -> Result<[u8; 32]> {

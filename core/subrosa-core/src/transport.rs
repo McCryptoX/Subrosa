@@ -567,6 +567,15 @@ pub fn build_arti_config(
 ) -> Result<TorClientConfig> {
     let mut builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
     builder.address_filter().allow_onion_addrs(true);
+    // Onion service keys live only in memory. The identity key is derived from the encrypted
+    // profile on every start, so a plaintext copy on disk would only help a forensic examiner.
+    builder
+        .storage()
+        .keystore()
+        .primary()
+        .kind(tor_config::ExplicitOrAuto::Explicit(
+            tor_keymgr::config::ArtiKeystoreKind::Ephemeral,
+        ));
     // Tune cellular / CGNAT tolerances: allow 30s for 6-hop rendezvous streams and retry
     // HSDir/intro recovery every 45s instead of Arti's 15-minute backoff after cell handoffs.
     builder

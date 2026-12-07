@@ -21,6 +21,7 @@ use crate::{
     error::{Result, SubrosaError},
     identity::{OneTimeInviteToken, compute_verification_emojis},
     keystore::{Argon2Params, Argon2idMasterPasswordProvider, KeyStoreProvider},
+    profile_slots,
     queue::{
         OutboundAttemptResult, PreparedTarget, finalize_outbound_batch, prepare_due_outbound_batch,
     },
@@ -51,7 +52,7 @@ const INVITE_SERVICE_GENERATION: u64 = 1;
 pub struct ProfileStatusDto {
     /// Whether the encrypted profile is currently unlocked in memory.
     pub unlocked: bool,
-    /// Whether `<data_dir>/subrosa.db` already exists on disk.
+    /// Whether a profile (or the legacy single database) exists in the data directory.
     pub profile_exists: bool,
     /// Human-readable display name.
     pub display_name: Option<String>,
@@ -299,6 +300,8 @@ struct UnlockedSession {
     engine: SubrosaEngine,
     keystore: Arc<dyn KeyStoreProvider>,
     data_dir: PathBuf,
+    /// Profile slot this session was opened from.
+    slot: usize,
 }
 
 #[flutter_rust_bridge::frb(ignore)]
@@ -358,8 +361,58 @@ fn session() -> &'static GlobalSession {
     })
 }
 
-fn db_and_salt_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
-    (data_dir.join("subrosa.db"), data_dir.join("keystore.salt"))
+/// Removes on-disk onion service state. Keys live only in memory; older versions wrote them
+/// in plaintext, and per-service folders would show how many identities used this device.
+fn scrub_onion_state(data_dir: &Path) {
+    let state = data_dir.join("net").join("state");
+    for sub in ["keystore", "hss"] {
+        let _ = std::fs::remove_dir_all(state.join(sub));
+    }
+}
+
+/// Writes placeholders into every slot except `keep`. Returns the placeholders it wrote.
+fn fill_other_slots(dir: &Path, keep: usize) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for slot in (0..profile_slots::SLOT_COUNT).filter(|s| *s != keep) {
+        let path = profile_slots::slot_path(dir, slot);
+        profile_slots::write_placeholder(&path)?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Opens the slot this password decrypts, or sets up a fresh installation in a random slot.
+fn open_or_create_slot(
+    dir: &Path,
+    keystore: &dyn KeyStoreProvider,
+    display_name: &str,
+    device_label: &str,
+) -> Result<(usize, SubrosaEngine)> {
+    let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
+    let salt_path = profile_slots::salt_path(dir);
+    if profile_slots::exists(dir) {
+        profile_slots::prepare(dir)?;
+        return SubrosaEngine::open_any_slot(
+            &profile_slots::slot_paths(dir),
+            &salt_path,
+            keystore,
+            &placeholder,
+        );
+    }
+    std::fs::create_dir_all(dir)?;
+    let slot = profile_slots::random_slot();
+    fill_other_slots(dir, slot)?;
+    let path = profile_slots::slot_path(dir, slot);
+    profile_slots::clear(&path)?;
+    let engine = SubrosaEngine::open_or_initialize(
+        &path,
+        &salt_path,
+        keystore,
+        display_name,
+        device_label,
+        &placeholder,
+    )?;
+    Ok((slot, engine))
 }
 
 /// Initializes `flutter_rust_bridge` runtime utilities once at process startup.
@@ -373,9 +426,7 @@ pub fn init_bridge_runtime() {
 #[flutter_rust_bridge::frb(sync)]
 #[allow(clippy::needless_pass_by_value)]
 pub fn is_profile_initialized(data_dir: String) -> bool {
-    let dir = PathBuf::from(data_dir);
-    let (db_path, salt_path) = db_and_salt_paths(&dir);
-    db_path.is_file() && salt_path.is_file()
+    profile_slots::exists(&PathBuf::from(data_dir))
 }
 
 /// Estimates how guessable a passphrase is locally and returns a score from 0 to 4.
@@ -422,8 +473,7 @@ async fn unlock_with_argon2_params(
         return Err("Das Master-Passwort muss mindestens 8 Zeichen lang sein.".into());
     }
     let dir = PathBuf::from(&data_dir);
-    let (db_path, salt_path) = db_and_salt_paths(&dir);
-    let already_exists = db_path.is_file() && salt_path.is_file();
+    let already_exists = profile_slots::exists(&dir);
 
     let clean_name = display_name.trim().to_owned();
     let clean_label = if device_label.trim().is_empty() {
@@ -446,25 +496,24 @@ async fn unlock_with_argon2_params(
         argon2_params,
     ));
     let ks_for_unlock = Arc::clone(&keystore);
-    let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
-        let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
-        let eng = SubrosaEngine::open_or_initialize(
-            &db_path,
-            &salt_path,
+    let dir_for_unlock = dir.clone();
+    let (slot, engine) = tokio::task::spawn_blocking(move || -> Result<(usize, SubrosaEngine)> {
+        let (slot, eng) = open_or_create_slot(
+            &dir_for_unlock,
             ks_for_unlock.as_ref(),
             &name_for_init,
             &clean_label,
-            &placeholder,
         )?;
         eng.storage()
             .recover_stuck_in_flight(current_unix_ts())?;
-        Ok(eng)
+        Ok((slot, eng))
     })
     .await
     .map_err(|_| "Interner Fehler beim Entsperren.".to_owned())?
     .map_err(sanitize_user_error)?;
 
     stop_network_inner().await;
+    scrub_onion_state(&dir);
 
     {
         let mut guard = session().profile.lock().await;
@@ -472,6 +521,7 @@ async fn unlock_with_argon2_params(
             engine,
             keystore,
             data_dir: dir,
+            slot,
         });
     }
 
@@ -512,7 +562,10 @@ pub async fn restore_account_from_backup(
     }
 
     let dir = PathBuf::from(&data_dir);
-    let (db_path, salt_path) = db_and_salt_paths(&dir);
+    let slot = profile_slots::random_slot();
+    let db_path = profile_slots::slot_path(&dir, slot);
+    let salt_path = profile_slots::salt_path(&dir);
+    let dir_for_restore = dir.clone();
     let backup_path = PathBuf::from(&backup_file_path);
     let clean_label = if device_label.trim().is_empty() {
         "macOS".to_owned()
@@ -528,7 +581,7 @@ pub async fn restore_account_from_backup(
     let engine = tokio::task::spawn_blocking(move || -> Result<SubrosaEngine> {
         // Only files created by this attempt are removed on failure, so a retry starts clean
         // and nothing that existed before is ever touched.
-        let created: Vec<PathBuf> = [
+        let mut created: Vec<PathBuf> = [
             db_path.clone(),
             salt_path.clone(),
             db_path.with_extension("db-wal"),
@@ -538,8 +591,9 @@ pub async fn restore_account_from_backup(
         .into_iter()
         .filter(|path| !path.exists())
         .collect();
-        let restored = std::fs::read(&backup_path)
-            .map_err(SubrosaError::from)
+        let restored = fill_other_slots(&dir_for_restore, slot)
+            .inspect(|written| created.extend(written.iter().cloned()))
+            .and_then(|_| std::fs::read(&backup_path).map_err(SubrosaError::from))
             .and_then(|backup_bytes| {
                 SubrosaEngine::restore_from_backup_bytes(
                     &db_path,
@@ -562,6 +616,7 @@ pub async fn restore_account_from_backup(
     .map_err(sanitize_user_error)?;
 
     stop_network_inner().await;
+    scrub_onion_state(&dir);
 
     {
         let mut guard = session().profile.lock().await;
@@ -569,6 +624,7 @@ pub async fn restore_account_from_backup(
             engine,
             keystore,
             data_dir: dir,
+            slot,
         });
     }
 
@@ -587,8 +643,96 @@ pub async fn lock_profile() -> std::result::Result<(), String> {
     let _lifecycle = session().network_lifecycle.lock().await;
     stop_network_inner().await;
     let mut guard = session().profile.lock().await;
-    *guard = None;
+    if let Some(unlocked) = guard.take() {
+        scrub_onion_state(&unlocked.data_dir);
+    }
     info!("locked local profile");
+    Ok(())
+}
+
+/// Sets up a second profile on this device with its own password, replacing whatever the
+/// other profile slot holds. The new profile copies this profile's network settings, so it
+/// connects the same way (for example over bridges). The current session stays unlocked.
+///
+/// # Errors
+/// Returns an error if locked, the password is too short or opens this profile, or setup fails.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn create_second_profile(
+    master_password: String,
+    display_name: String,
+    device_label: String,
+) -> std::result::Result<(), String> {
+    create_second_profile_with_params(
+        master_password,
+        display_name,
+        device_label,
+        Argon2Params::production_default(),
+    )
+    .await
+}
+
+async fn create_second_profile_with_params(
+    master_password: String,
+    display_name: String,
+    device_label: String,
+    argon2_params: Argon2Params,
+) -> std::result::Result<(), String> {
+    if master_password.chars().count() < 8 {
+        return Err("Das Passwort muss mindestens 8 Zeichen lang sein.".into());
+    }
+    let name = display_name.trim().to_owned();
+    if name.is_empty() {
+        return Err("Bitte einen Anzeigenamen angeben.".into());
+    }
+    let label = if device_label.trim().is_empty() {
+        "macOS".to_owned()
+    } else {
+        device_label.trim().to_owned()
+    };
+    let (dir, slot, settings, fallback) = {
+        let guard = session().profile.lock().await;
+        let unlocked = guard
+            .as_ref()
+            .ok_or_else(|| "Profil ist gesperrt.".to_owned())?;
+        let engine = &unlocked.engine;
+        (
+            unlocked.data_dir.clone(),
+            unlocked.slot,
+            engine.storage().get_network_settings().map_err(sanitize_user_error)?,
+            engine.network_fallback().map_err(sanitize_user_error)?,
+        )
+    };
+    let keystore =
+        Argon2idMasterPasswordProvider::new(SecretString::from(master_password), argon2_params);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let salt_path = profile_slots::salt_path(&dir);
+        if SubrosaEngine::password_opens(&profile_slots::slot_path(&dir, slot), &salt_path, &keystore)? {
+            return Err(SubrosaError::Rejected(
+                "Dieses Passwort gehört schon zu diesem Profil. Bitte ein anderes wählen.",
+            ));
+        }
+        let target = profile_slots::slot_path(&dir, profile_slots::other_slot(slot));
+        profile_slots::clear(&target)?;
+        let placeholder = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
+        let created = SubrosaEngine::open_or_initialize(
+            &target, &salt_path, &keystore, &name, &label, &placeholder,
+        )
+        .and_then(|engine| {
+            if let Some(ref rec) = settings {
+                engine.storage().upsert_network_settings(rec)?;
+            }
+            engine.set_network_fallback(fallback.0, fallback.1)
+        });
+        if created.is_err() {
+            let _ = profile_slots::clear(&target);
+            let _ = profile_slots::write_placeholder(&target);
+        }
+        created
+    })
+    .await
+    .map_err(|_| "Interner Fehler beim Anlegen des Profils.".to_owned())?
+    .map_err(sanitize_user_error)?;
+    info!("set up second local profile");
     Ok(())
 }
 
@@ -2781,7 +2925,7 @@ mod tests {
         );
 
         let re_status = unlock_with_argon2_params(
-            dir_str,
+            dir_str.clone(),
             "CorrectHorseBatteryStaple!".into(),
             String::new(),
             String::new(),
@@ -2790,7 +2934,114 @@ mod tests {
         )
         .await?;
         assert!(re_status.unlocked);
+
+        check_second_profile(dir.path(), &dir_str, re_status.account_id).await?;
         lock_profile().await?;
+        Ok(())
+    }
+
+    /// Sets up a second profile from the unlocked first one and unlocks each by its password.
+    async fn check_second_profile(
+        dir: &Path,
+        dir_str: &str,
+        first_account: Option<String>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Second profile: own password, own identity, same network settings, no trace on disk.
+        let fast = Argon2Params::fast_for_tests();
+        assert!(
+            create_second_profile_with_params(
+                "CorrectHorseBatteryStaple!".into(),
+                "Doppel".into(),
+                String::new(),
+                fast,
+            )
+            .await
+            .is_err()
+        );
+        create_second_profile_with_params(
+            "PlainOldGardenNotes".into(),
+            "Bea".into(),
+            String::new(),
+            fast,
+        )
+        .await?;
+        lock_profile().await?;
+        assert!(!dir.join("net/state/keystore").exists());
+        assert!(!dir.join("subrosa.db").exists());
+        assert!(profile_slots::slot_paths(dir).iter().all(|p| p.is_file()));
+
+        let unlock = |password: &'static str| {
+            unlock_with_argon2_params(
+                dir_str.to_owned(),
+                password.into(),
+                String::new(),
+                String::new(),
+                false,
+                fast,
+            )
+        };
+        let second = unlock("PlainOldGardenNotes").await?;
+        assert_eq!(second.display_name.as_deref(), Some("Bea"));
+        assert_ne!(second.account_id, first_account);
+        assert!(get_network_settings().await?.proxy_enabled);
+        lock_profile().await?;
+        let first = unlock("CorrectHorseBatteryStaple!").await?;
+        assert_eq!(first.display_name.as_deref(), Some("Alice"));
+        assert_eq!(first.account_id, first_account);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profile_moves_into_a_slot_and_placeholders_stay_untouched() -> Result<()> {
+        let dir = tempdir()?;
+        let keystore = |pw: &str| {
+            Argon2idMasterPasswordProvider::new(
+                SecretString::from(pw.to_owned()),
+                Argon2Params::fast_for_tests(),
+            )
+        };
+        let endpoint = EndpointHandle::parse(PENDING_ENDPOINT_PLACEHOLDER)?;
+        let legacy = SubrosaEngine::open_or_initialize(
+            &dir.path().join("subrosa.db"),
+            &profile_slots::salt_path(dir.path()),
+            &keystore("LegacyPassword1"),
+            "Alt",
+            "Mac",
+            &endpoint,
+        )?;
+        let account = legacy.local_account_id().to_owned();
+        drop(legacy);
+
+        profile_slots::prepare(dir.path())?;
+        let snapshot = |d: &Path| -> Result<Vec<(PathBuf, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(d.join("profiles"))? {
+                let path = entry?.path();
+                let bytes = std::fs::read(&path)?;
+                files.push((path, bytes));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = snapshot(dir.path())?;
+        assert!(matches!(
+            SubrosaEngine::open_any_slot(
+                &profile_slots::slot_paths(dir.path()),
+                &profile_slots::salt_path(dir.path()),
+                &keystore("WrongPassword1"),
+                &endpoint,
+            ),
+            Err(SubrosaError::InvalidMasterPassword)
+        ));
+        assert_eq!(snapshot(dir.path())?, before);
+
+        let (_, engine) = SubrosaEngine::open_any_slot(
+            &profile_slots::slot_paths(dir.path()),
+            &profile_slots::salt_path(dir.path()),
+            &keystore("LegacyPassword1"),
+            &endpoint,
+        )?;
+        assert_eq!(engine.local_account_id(), account);
         Ok(())
     }
 

@@ -1406,6 +1406,7 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
   late bool _readReceipts;
   late bool _lockOnSystemLock;
   bool _saving = false;
+  bool _secondProfileCreated = false;
   String? _error;
 
   @override
@@ -1505,6 +1506,27 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
                       'Sperrt sofort und leert die Zwischenablage.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                icon: const Icon(Icons.person_add_alt_outlined, size: 18),
+                label: const Text('Zweites Profil einrichten…'),
+                onPressed: _saving
+                    ? null
+                    : () async {
+                        final bool created = await showSecondProfileDialog(context);
+                        if (created && mounted) {
+                          setState(() => _secondProfileCreated = true);
+                        }
+                      },
+              ),
+            ),
+            if (_secondProfileCreated)
+              Text(
+                'Zweites Profil eingerichtet. Sperre Subrosa und entsperre mit dem neuen Passwort, um es zu öffnen.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             if (_error != null) ...<Widget>[
               const SizedBox(height: 10),
               Text(
@@ -1523,6 +1545,159 @@ class _DisplayNameDialogState extends State<_DisplayNameDialog> {
         FilledButton(
           onPressed: _saving ? null : _save,
           child: const Text('Speichern'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Sets up a second profile with its own password in the other profile slot.
+///
+/// The wording is identical in every profile, so the dialog does not reveal whether a
+/// second profile already exists.
+Future<bool> showSecondProfileDialog(BuildContext context) async {
+  final bool? created = await showDialog<bool>(
+    context: context,
+    builder: (BuildContext ctx) => const _SecondProfileDialog(),
+  );
+  return created ?? false;
+}
+
+class _SecondProfileDialog extends StatefulWidget {
+  const _SecondProfileDialog();
+
+  @override
+  State<_SecondProfileDialog> createState() => _SecondProfileDialogState();
+}
+
+class _SecondProfileDialogState extends State<_SecondProfileDialog> {
+  final TextEditingController _nameCtrl = TextEditingController();
+  final TextEditingController _passCtrl = TextEditingController();
+  final TextEditingController _repeatCtrl = TextEditingController();
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _passCtrl.dispose();
+    _repeatCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _create() async {
+    if (_passCtrl.text != _repeatCtrl.text) {
+      setState(() => _error = 'Die Passwörter stimmen nicht überein.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await api.createSecondProfile(
+        masterPassword: _passCtrl.text,
+        displayName: _nameCtrl.text,
+        deviceLabel: '',
+      );
+      if (mounted) {
+        Navigator.of(context).pop(true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = _cleanError(e);
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('Zweites Profil einrichten'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Text(
+                'Ein zweites Profil hat eigene Kontakte, einen eigenen Namen und ein eigenes Passwort. '
+                'Beim Entsperren entscheidet allein das Passwort, welches Profil sich öffnet. '
+                'Von außen ist nicht zu erkennen, ob es ein zweites Profil gibt.',
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Ein eventuell schon vorhandenes anderes Profil auf diesem Gerät wird dabei '
+                'unwiderruflich ersetzt. Dieses Profil bleibt erhalten.',
+                style: TextStyle(color: colors.error),
+              ),
+              if (Platform.isMacOS) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(
+                  'Ein im Schlüsselbund gemerktes Passwort öffnet immer das Profil, zu dem es gehört. '
+                  'Die Notfall-Sperre löscht diesen Eintrag.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 14),
+              TextField(
+                controller: _nameCtrl,
+                enabled: !_saving,
+                decoration: const InputDecoration(
+                  labelText: 'Anzeigename im zweiten Profil',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _passCtrl,
+                enabled: !_saving,
+                obscureText: true,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: 'Passwort für das zweite Profil',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 6),
+              PasswordStrengthBar(password: _passCtrl.text),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _repeatCtrl,
+                enabled: !_saving,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Passwort wiederholen',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              if (_error != null) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(_error!, style: TextStyle(color: colors.error)),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Abbrechen'),
+        ),
+        FilledButton(
+          onPressed: _saving ? null : _create,
+          child: _saving
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Einrichten'),
         ),
       ],
     );

@@ -520,4 +520,38 @@ void main() {
       _assertNoForbiddenOpsecTerms(tester);
     },
   );
+
+  testWidgets(
+    'Second profile dialog warns identically and needs matching passwords',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: Scaffold(
+            body: Builder(
+              builder: (BuildContext ctx) => ElevatedButton(
+                onPressed: () => showSecondProfileDialog(ctx),
+                child: const Text('Einrichten öffnen'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Einrichten öffnen'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Zweites Profil einrichten'), findsOneWidget);
+      expect(find.textContaining('unwiderruflich ersetzt'), findsOneWidget);
+      _assertNoForbiddenOpsecTerms(tester);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Passwort wiederholen'),
+        'abweichend',
+      );
+      await tester.tap(find.text('Einrichten'));
+      await tester.pumpAndSettle();
+      expect(find.text('Die Passwörter stimmen nicht überein.'), findsOneWidget);
+    },
+  );
 }
