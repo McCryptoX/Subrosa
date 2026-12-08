@@ -25,6 +25,36 @@ Diese Datei hält fest, wo die Entwicklung steht, damit jede Person (oder jedes 
 7. **Vertrauen in Builds:** reproduzierbare Builds, Build-Attestations, Developer-ID-Notarisierung für macOS (Workflow vorbereitet, Secrets fehlen), Signatur des Windows-Installers.
 8. **Hardware-Schlüsselspeicher** (Secure Enclave, TPM, StrongBox) und **Mobilgeräte**.
 
+## Neuen Rechner einrichten (macOS)
+
+Alles Nötige liegt im Repository. Getestete Versionen:
+
+```bash
+xcode-select --install          # danach Xcode (getestet 27.2) aus dem App Store
+brew install rustup llvm go gh minisign
+rustup toolchain install 1.100.1 --component clippy && rustup default 1.100.1
+brew install --cask flutter     # getestet 3.50.1 (Stable)
+cargo install flutter_rust_bridge_codegen --version 2.13.0
+cargo install cargo-audit
+gh auth login
+git clone https://github.com/McCryptoX/Subrosa.git
+```
+
+Brücken-Transport für lokale macOS-Builds (dieselbe Version wie in der CI, Go 1.27.4):
+
+```bash
+GOBIN="$HOME/.local/bin" CGO_ENABLED=0 go install -trimpath gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird@v0.0.0-20261201155143-0332f937b740
+```
+
+Danach die Prüfungen aus dem README laufen lassen. Windows und Linux werden nur in der CI gebaut.
+
+**Nicht im Repository und bewusst nicht auf GitHub:**
+
+- Der geheime Release-Schlüssel `~/.minisign/subrosa-release.key` und sein Passwort. Ohne ihn lassen sich keine Releases mehr mit dem festgeschriebenen Schlüssel signieren. Er gehört offline gesichert (verschlüsselter USB-Stick, Passwortmanager), nie ins Repository.
+- Die eigenen Subrosa-Profile. Vor einer Neuinstallation in der App ein verschlüsseltes Backup (`*.subrosa-backup`) exportieren und extern sichern. Ohne Backup sind Identität, Kontakte und Verläufe verloren; Kontakte müssen dann neu eingeladen werden.
+
+Geht der Release-Schlüssel verloren: neues Schlüsselpaar erzeugen (`minisign -G -p docs/release-minisign.pub -s ~/.minisign/subrosa-release.key`), README und `docs/SECURITY.md` aktualisieren und den Wechsel in den nächsten Release-Notes deutlich erklären. Die Nutzer sollten den neuen Schlüssel über einen zweiten Kanal bestätigen.
+
 ## Release-Ablauf
 
 1. CI auf `main` grün.
