@@ -260,7 +260,7 @@ Subrosa/
 ├── scripts/build_macos_adhoc.sh            # Lokaler macOS-Build mit otool-Prüfung, Ad-hoc-Signatur und ZIP
 ├── scripts/sign_release.sh                 # Signiert Release-Dateien offline mit minisign
 ├── scripts/subrosa-windows.iss             # Inno-Setup-Skript für den Windows-Installer
-└── docs/                                   # ARCHITECTURE.md, SECURITY.md und Grafiken
+└── docs/                                   # ARCHITECTURE.md, SECURITY.md, OFFLINE_DELIVERY.md, ROADMAP.md und Grafiken
 ```
 
 </details>
@@ -309,6 +309,7 @@ SUBROSA_DATA_DIR=/tmp/subrosa-bob   open -n app/build/macos/Build/Products/Relea
 | :--- | :--- |
 | [**Sicherheitsarchitektur und Bedrohungsmodell**](docs/SECURITY.md) | Kryptographische Details, Identitätsmodell, Backups und priorisierte Architekturentscheidungen |
 | [**Systemarchitektur und Abhängigkeiten**](docs/ARCHITECTURE.md) | Aufbau des Monorepos, Crate-Versionen und Roadmap |
+| [**Stand und nächste Schritte**](docs/ROADMAP.md) | Was fertig ist, was offen ist, Release-Ablauf und Regeln zum Weitermachen |
 | [**Flutter-App**](app/README.md) | FFI-Neugenerierung, mehrere Instanzen und Start auf einem zweiten Mac |
 | [**Mitwirken**](CONTRIBUTING.md) | Architekturgrenzen, Benennungsregeln und Pflichtprüfungen |
 
